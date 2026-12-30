@@ -33,9 +33,13 @@ pub struct Query {
 
 impl Query {
     fn takes(&self, about: &About, line: &Line) -> bool {
+        self.about.contains(about) && self.matches(line)
+    }
+
+    /// Whether the line is one that is asked for, whatever it is about.
+    pub fn matches(&self, line: &Line) -> bool {
         let is = |wanted: &Option<String>, has: &Option<String>| wanted.is_none() || wanted == has;
         (self.since..=self.until).contains(&line.time)
-            && self.about.contains(about)
             && (self.level.is_none() || self.level == line.level)
             && is(&self.call, &line.call)
             && is(&self.trace, &line.trace)

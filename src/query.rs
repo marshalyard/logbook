@@ -18,12 +18,15 @@ pub struct Asked {
     /// The name of one thing, or the start of names before a `*`.
     pub about: Option<String>,
     pub query: Query,
+    /// Whether to go on with the lines that come.
+    pub follow: bool,
 }
 
 impl Asked {
     /// Reads what follows the `?`, or says what is wrong with it.
     pub fn read(parameters: &str, now: Time) -> Result<Self, String> {
         let mut about = None;
+        let mut follow = false;
         let since = now.saturating_sub(Time::try_from(SINCE.as_nanos()).unwrap_or(0));
         let mut query = Query {
             since,
@@ -39,6 +42,7 @@ impl Asked {
                 time(&value, now).ok_or_else(|| wrong("a time such as 1h or 2026-12-30T15:04:05Z"))
             };
             match name {
+                "follow" => follow = true,
                 "about" => about = Some(value.clone()),
                 "since" => query.since = time()?,
                 "until" => query.until = time()?,
@@ -57,7 +61,14 @@ impl Asked {
                 _ => return Err(format!("there is no parameter `{name}`")),
             }
         }
-        Ok(Self { about, query })
+        if follow && query.until != Time::MAX {
+            return Err("`until` cannot be followed".into());
+        }
+        Ok(Self {
+            about,
+            query,
+            follow,
+        })
     }
 
     /// Whether the thing called `name` is asked for: by its whole name, or by what follows the

@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use http::header::{ALLOW, CONTENT_TYPE};
-use http::{HeaderValue, Method, Request, StatusCode};
+use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::{Either, Full};
 use hyper::body::Incoming;
 use serde_json::{json, Map, Value};
 use telegraph::access::Ask;
@@ -18,11 +20,13 @@ use telegraph::identity::{take, Name};
 use telegraph::metrics::Text;
 use telegraph::server::{answer, operate, read, serve, with, Reply};
 use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
 
 use crate::config::Config;
+use crate::follow::{self, Followers, Stream};
 use crate::intake;
 use crate::query::{now, shown, Asked};
-use crate::store::{About, Line, Owner, Store, Time};
+use crate::store::{About, Found, Line, Owner, Store, Time};
 
 const MAX_CONNECTIONS: usize = 128;
 /// The most of one request that sends lines.
@@ -49,7 +53,13 @@ struct Shared {
     not_allowed: AtomicU64,
     invalid: AtomicU64,
     queries: AtomicU64,
+    followers: Followers,
+    /// Set when the server stops, so that answers that go on end.
+    stopping: watch::Sender<bool>,
 }
+
+/// An answer: whole, or one that goes on.
+type Answered = Response<Either<Full<Bytes>, Stream>>;
 
 impl Server {
     /// Opens the store, connects to stationmaster if there is one, and listens.
@@ -86,6 +96,8 @@ impl Server {
                 not_allowed: AtomicU64::new(0),
                 invalid: AtomicU64::new(0),
                 queries: AtomicU64::new(0),
+                followers: Followers::default(),
+                stopping: watch::Sender::new(false),
             }),
         })
     }
@@ -98,9 +110,14 @@ impl Server {
         let shared = self.shared;
         let upkeep = tokio::spawn(upkeep(shared.clone()));
         let handled = shared.clone();
+        let stopping = shared.stopping.clone();
+        let stop = async move {
+            stop.await;
+            stopping.send_replace(true);
+        };
         serve(self.listener, MAX_CONNECTIONS, stop, move |request| {
             let shared = handled.clone();
-            async move { shared.respond(request).await }
+            async move { shared.route(request).await }
         })
         .await;
         upkeep.abort();
@@ -137,6 +154,72 @@ async fn upkeep(shared: Arc<Shared>) {
 }
 
 impl Shared {
+    async fn route(self: Arc<Self>, mut request: Request<Incoming>) -> Answered {
+        let owner_and_rest = |path: &str| match path.strip_prefix("/v1/tenants/") {
+            Some(rest) => {
+                let (tenant, rest) = rest.split_once('/')?;
+                Some((Owner::tenant(tenant)?, rest.to_string()))
+            }
+            None => {
+                let rest = path.strip_prefix("/v1/").unwrap_or("");
+                Some((Owner::Installation, rest.to_string()))
+            }
+        };
+        let follows = match owner_and_rest(request.uri().path()) {
+            Some((owner, rest)) if rest == "lines" && request.method() == Method::GET => {
+                let parameters = request.uri().query().unwrap_or("");
+                let asked = Asked::read(parameters, now());
+                asked
+                    .ok()
+                    .filter(|asked| asked.follow)
+                    .map(|asked| (owner, asked))
+            }
+            _ => None,
+        };
+        let Some((owner, asked)) = follows else {
+            return self.respond(request).await.map(Either::Left);
+        };
+        match self.caller(&mut request) {
+            Ok(caller) => self.follow(owner, caller, asked).await,
+            Err(refusal) => refusal.map(Either::Left),
+        }
+    }
+
+    /// Who asks to read, or the answer that refuses them.
+    fn caller(&self, request: &mut Request<Incoming>) -> Result<Option<Name>, Reply> {
+        let Some(guard) = &self.guard else {
+            return Ok(None);
+        };
+        let token = take(request.headers_mut(), true);
+        guard.signed_in(token.as_deref()).map(Some)
+    }
+
+    async fn follow(self: Arc<Self>, owner: Owner, caller: Option<Name>, asked: Asked) -> Answered {
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        // Before the store is read, so that no line falls between the two.
+        let Some(following) = self.followers.follow(&owner) else {
+            let text = "too many are following already";
+            return answer(StatusCode::TOO_MANY_REQUESTS, text).map(Either::Left);
+        };
+        match self.found(&owner, caller.as_ref(), asked).await {
+            Ok((asked, found, left_out)) => {
+                let (sender, stream) = mpsc::channel(1);
+                let follow = follow::Follow {
+                    following,
+                    asked,
+                    found: found.lines,
+                    to: sender,
+                };
+                let shared = self.clone();
+                let may_read = move |name: &str| shared.may_read(caller.as_ref(), name);
+                tokio::spawn(follow.run(may_read, self.stopping.subscribe()));
+                let body = Either::Right(Stream(stream));
+                ndjson(body, left_out, found.incomplete)
+            }
+            Err(problem) => unreadable(&problem).map(Either::Left),
+        }
+    }
+
     async fn respond(&self, mut request: Request<Incoming>) -> Reply {
         if let Some(answer) = operate(&request, || Ok(()), || self.metrics()) {
             return answer;
@@ -167,15 +250,9 @@ impl Shared {
             return allowed_only("GET");
         }
         // Who asks, before anything is said.
-        let caller = match &self.guard {
-            Some(guard) => {
-                let token = take(request.headers_mut(), true);
-                match guard.signed_in(token.as_deref()) {
-                    Ok(caller) => Some(caller),
-                    Err(refusal) => return refusal,
-                }
-            }
-            None => None,
+        let caller = match self.caller(&mut request) {
+            Ok(caller) => caller,
+            Err(refusal) => return refusal,
         };
         self.queries.fetch_add(1, Ordering::Relaxed);
         let parameters = request.uri().query().unwrap_or("");
@@ -183,13 +260,7 @@ impl Shared {
             "lines" => self.lines(&owner, caller.as_ref(), parameters).await,
             _ => self.about(&owner, caller.as_ref()).await,
         };
-        found.unwrap_or_else(|problem| {
-            eprintln!("warning: cannot read lines: {problem}");
-            answer(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "the lines cannot be read",
-            )
-        })
+        found.unwrap_or_else(|problem| unreadable(&problem))
     }
 
     async fn take_in(&self, mut request: Request<Incoming>) -> Reply {
@@ -214,9 +285,11 @@ impl Shared {
             .fetch_add(batch.not_allowed, Ordering::Relaxed);
         self.invalid.fetch_add(batch.invalid, Ordering::Relaxed);
         for (owner, lines) in batch.lines {
-            match self.store.add(&owner, lines).await {
+            match self.store.add_new(&owner, lines).await {
                 Ok(added) => {
-                    self.accepted.fetch_add(added as u64, Ordering::Relaxed);
+                    let count = added.len() as u64;
+                    self.accepted.fetch_add(count, Ordering::Relaxed);
+                    self.followers.hand_on(&owner, added);
                 }
                 // The sender tries again, and what was stored is not taken twice.
                 Err(problem) => {
@@ -261,21 +334,33 @@ impl Shared {
         Ok((about, left_out))
     }
 
+    /// The lines in the store that are asked for and may be read, what was asked with the things
+    /// that are searched, and whether some may not be read.
+    async fn found(
+        &self,
+        owner: &Owner,
+        caller: Option<&Name>,
+        mut asked: Asked,
+    ) -> io::Result<(Asked, Found, bool)> {
+        let (about, left_out) = self
+            .permitted(owner, caller, |name| asked.takes(name))
+            .await?;
+        asked.query.about = about.into_iter().map(|(name, _)| name).collect();
+        let found = self.store.search(owner, &asked.query).await?;
+        Ok((asked, found, left_out))
+    }
+
     async fn lines(
         &self,
         owner: &Owner,
         caller: Option<&Name>,
         parameters: &str,
     ) -> io::Result<Reply> {
-        let mut asked = match Asked::read(parameters, now()) {
+        let asked = match Asked::read(parameters, now()) {
             Ok(asked) => asked,
             Err(problem) => return Ok(answer(StatusCode::BAD_REQUEST, &problem)),
         };
-        let (about, left_out) = self
-            .permitted(owner, caller, |name| asked.takes(name))
-            .await?;
-        asked.query.about = about.into_iter().map(|(name, _)| name).collect();
-        let found = self.store.search(owner, &asked.query).await?;
+        let (_, found, left_out) = self.found(owner, caller, asked).await?;
         let lines = found.lines.iter().map(|(about, line)| shape(about, line));
         Ok(listed(lines, left_out, found.incomplete))
     }
@@ -303,6 +388,9 @@ impl Shared {
         let name = "logbook_queries_total";
         text.head(name, "counter", "Requests to read lines.");
         text.sample(name, "", self.queries.load(Ordering::Relaxed));
+        let name = "logbook_followers";
+        text.head(name, "gauge", "Those who follow right now.");
+        text.sample(name, "", self.followers.count() as u64);
         let name = "logbook_damaged_files_total";
         text.head(name, "counter", "Files that were damaged and set aside.");
         text.sample(name, "", self.store.damaged());
@@ -314,7 +402,7 @@ impl Shared {
 }
 
 /// A line as the API gives it.
-fn shape(about: &str, line: &Line) -> Value {
+pub(crate) fn shape(about: &str, line: &Line) -> Value {
     let mut shown_line = Map::new();
     let mut put = |key: &str, value: Value| shown_line.insert(key.into(), value);
     put("time", shown(line.time).into());
@@ -342,8 +430,11 @@ fn shape(about: &str, line: &Line) -> Value {
 /// One JSON object on each line of text.
 fn listed(lines: impl Iterator<Item = Value>, left_out: bool, incomplete: bool) -> Reply {
     let body: String = lines.map(|line| format!("{line}\n")).collect();
-    let mut reply = answer(StatusCode::OK, "");
-    *reply.body_mut() = http_body_util::Full::new(body.into());
+    ndjson(Full::new(body.into()), left_out, incomplete)
+}
+
+fn ndjson<B>(body: B, left_out: bool, incomplete: bool) -> Response<B> {
+    let mut reply = Response::new(body);
     let ndjson = HeaderValue::from_static("application/x-ndjson");
     reply.headers_mut().insert(CONTENT_TYPE, ndjson);
     for (header, there) in [
@@ -356,6 +447,12 @@ fn listed(lines: impl Iterator<Item = Value>, left_out: bool, incomplete: bool) 
         }
     }
     reply
+}
+
+fn unreadable(problem: &io::Error) -> Reply {
+    eprintln!("warning: cannot read lines: {problem}");
+    let text = "the lines cannot be read";
+    answer(StatusCode::INTERNAL_SERVER_ERROR, text)
 }
 
 fn nothing() -> Reply {

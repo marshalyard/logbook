@@ -159,10 +159,10 @@ impl Writer {
         *highest = number.max(*highest);
     }
 
-    pub(super) fn add(&mut self, lines: Vec<(About, Line)>) -> io::Result<usize> {
+    pub(super) fn add(&mut self, lines: Vec<(About, Line)>) -> io::Result<Vec<(About, Line)>> {
         let mut seen = HashMap::new();
         let mut days: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
-        let mut added = 0;
+        let mut added = Vec::new();
         for (about, line) in lines {
             let highest = seen.get(&line.run).or_else(|| self.seen.get(&line.run));
             if highest.is_some_and(|&highest| line.number <= highest) {
@@ -171,7 +171,7 @@ impl Writer {
             seen.insert(line.run, line.number);
             let encoded = line::encode(&about, &line);
             days.entry(line.time / DAY).or_default().push(encoded);
-            added += 1;
+            added.push((about, line));
         }
         for (day, payloads) in days {
             self.append(day_name(day), &payloads)?;

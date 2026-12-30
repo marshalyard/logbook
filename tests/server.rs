@@ -23,7 +23,8 @@ struct Logbook {
     client: Http,
     station: Option<Stationmaster>,
     _dir: tempfile::TempDir,
-    _stop: oneshot::Sender<()>,
+    stop: Option<oneshot::Sender<()>>,
+    running: tokio::task::JoinHandle<()>,
 }
 
 #[derive(Debug)]
@@ -68,7 +69,7 @@ impl Logbook {
         let server = Server::start(&config).await.unwrap();
         let url = format!("http://{}", server.local_addr().unwrap());
         let (stop, stopped) = oneshot::channel::<()>();
-        tokio::spawn(server.run_until(async {
+        let running = tokio::spawn(server.run_until(async {
             let _ = stopped.await;
         }));
         Self {
@@ -76,7 +77,8 @@ impl Logbook {
             client: client::http(false).unwrap().0,
             station,
             _dir: dir,
-            _stop: stop,
+            stop: Some(stop),
+            running,
         }
     }
 
@@ -113,16 +115,7 @@ impl Logbook {
     }
 
     async fn ask(&mut self, method: Method, path: &str, who: Option<&str>) -> Answer {
-        let mut request = Request::new(Full::new(Bytes::new()));
-        *request.method_mut() = method;
-        *request.uri_mut() = format!("{}{path}", self.url).parse().unwrap();
-        if let Some(who) = who {
-            let identity = self.station().identity(who);
-            let audience = "stationmaster::component/logbook".parse().unwrap();
-            let token = identity.token(&identity.name, &[&audience], SIGN_IN);
-            let token = token.parse().unwrap();
-            request.headers_mut().insert("marshalyard-token", token);
-        }
+        let request = self.request(method, path, who);
         let response = self.client.request(request).await.unwrap();
         let status = response.status().as_u16();
         let left_out = response.headers().contains_key("logbook-left-out");
@@ -136,6 +129,31 @@ impl Logbook {
             left_out,
             lines: lines.collect(),
             text,
+        }
+    }
+
+    fn request(&mut self, method: Method, path: &str, who: Option<&str>) -> Request<Full<Bytes>> {
+        let mut request = Request::new(Full::new(Bytes::new()));
+        *request.method_mut() = method;
+        *request.uri_mut() = format!("{}{path}", self.url).parse().unwrap();
+        if let Some(who) = who {
+            let identity = self.station().identity(who);
+            let audience = "stationmaster::component/logbook".parse().unwrap();
+            let token = identity.token(&identity.name, &[&audience], SIGN_IN);
+            let token = token.parse().unwrap();
+            request.headers_mut().insert("marshalyard-token", token);
+        }
+        request
+    }
+
+    /// Asks to be given what comes, as long as the answer is kept.
+    async fn follow(&mut self, path: &str, who: &str) -> Following {
+        let request = self.request(Method::GET, path, Some(who));
+        let response = self.client.request(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+        Following {
+            body: response.into_body(),
+            read: String::new(),
         }
     }
 
@@ -338,4 +356,110 @@ fn others_cannot_reach_it_without_stationmaster() {
         .to_string();
     assert!(refused.contains("stationmaster"), "{refused}");
     assert!(logbook::config::load("server: { listen: '127.0.0.1:8030' }", &|_| None).is_ok());
+}
+
+/// An answer that goes on.
+struct Following {
+    body: hyper::body::Incoming,
+    read: String,
+}
+
+impl Following {
+    /// The next line, or nothing if the answer has ended.
+    async fn line(&mut self) -> Option<String> {
+        loop {
+            if let Some((line, rest)) = self.read.split_once('\n') {
+                let line = line.to_string();
+                self.read = rest.to_string();
+                return Some(line);
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(30), self.body.frame());
+            let data = frame.await.expect("something in time")?.ok()?;
+            let data = data.into_data().unwrap();
+            self.read.push_str(std::str::from_utf8(&data).unwrap());
+        }
+    }
+
+    async fn text(&mut self) -> String {
+        let line = self.line().await.expect("the answer goes on");
+        let line: Value = serde_json::from_str(&line).unwrap();
+        line["text"].as_str().unwrap().into()
+    }
+}
+
+const FOLLOW: &str = "/v1/tenants/shop/lines?follow";
+
+#[tokio::test]
+async fn a_follower_gets_what_was_there_and_then_what_comes() {
+    let mut logbook = Logbook::start(true).await;
+    logbook.allow(DEV, &[RESIZE]).await;
+    let roundhouse = logbook.component(ROUNDHOUSE).await;
+    send(&roundhouse, &[(RESIZE, "before"), (SEND, "not yours")]).await;
+    let mut following = logbook.follow(FOLLOW, DEV).await;
+    assert_eq!(following.text().await, "before");
+    send(&roundhouse, &[(SEND, "still not"), (RESIZE, "after")]).await;
+    assert_eq!(following.text().await, "after");
+    // An empty line shows that the connection lives.
+    assert_eq!(following.line().await.as_deref(), Some(""));
+}
+
+#[tokio::test]
+async fn only_what_is_asked_for_is_followed() {
+    let mut logbook = Logbook::start(true).await;
+    logbook.allow(DEV, &["roundhouse:shop:function/*"]).await;
+    let roundhouse = logbook.component(ROUNDHOUSE).await;
+    let path = format!("{FOLLOW}&about=function/resize&text=yes");
+    let mut following = logbook.follow(&path, DEV).await;
+    let lines = [(SEND, "yes"), (RESIZE, "no"), (RESIZE, "yes, this")];
+    send(&roundhouse, &lines).await;
+    assert_eq!(following.text().await, "yes, this");
+}
+
+#[tokio::test]
+async fn whoever_loses_the_permission_stops_reading() {
+    let mut logbook = Logbook::start(true).await;
+    logbook.allow(DEV, &[RESIZE]).await;
+    let roundhouse = logbook.component(ROUNDHOUSE).await;
+    send(&roundhouse, &[(RESIZE, "before")]).await;
+    let mut following = logbook.follow(FOLLOW, DEV).await;
+    assert_eq!(following.text().await, "before");
+    logbook.allow(DEV, &[SEND]).await;
+    send(&roundhouse, &[(RESIZE, "secret")]).await;
+    assert_eq!(following.line().await, None);
+}
+
+#[tokio::test]
+async fn a_tenant_has_ten_followers_and_stopping_ends_them() {
+    let mut logbook = Logbook::start(true).await;
+    logbook.allow(DEV, &[RESIZE]).await;
+    let mut all = Vec::new();
+    for _ in 0..10 {
+        all.push(logbook.follow(FOLLOW, DEV).await);
+    }
+    assert_eq!(logbook.get(FOLLOW, DEV).await.status, 429);
+    // One that leaves makes room.
+    all.pop();
+    let mut tries = 0;
+    loop {
+        let request = logbook.request(Method::GET, FOLLOW, Some(DEV));
+        let response = logbook.client.request(request).await.unwrap();
+        if response.status() == 200 {
+            break;
+        }
+        tries += 1;
+        assert!(tries < 100, "no room");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    logbook.stop.take().unwrap().send(()).unwrap();
+    assert_eq!(all[0].line().await, None);
+    let running = tokio::time::timeout(Duration::from_secs(5), &mut logbook.running);
+    running.await.expect("stopped").unwrap();
+}
+
+#[tokio::test]
+async fn following_up_to_a_time_means_nothing() {
+    let mut logbook = Logbook::start(true).await;
+    logbook.allow(DEV, &[RESIZE]).await;
+    let answer = logbook.get(&format!("{FOLLOW}&until=1m"), DEV).await;
+    assert_eq!(answer.status, 400, "{}", answer.text);
 }

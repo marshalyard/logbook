@@ -111,6 +111,15 @@ impl Store {
 
     /// Writes the lines, and returns how many there were that it did not have yet.
     pub async fn add(&self, of: &Owner, lines: Vec<(About, Line)>) -> io::Result<usize> {
+        Ok(self.add_new(of, lines).await?.len())
+    }
+
+    /// Like [`add`](Self::add), and gives the lines that it did not have.
+    pub async fn add_new(
+        &self,
+        of: &Owner,
+        lines: Vec<(About, Line)>,
+    ) -> io::Result<Vec<(About, Line)>> {
         let mut writer = self.writer(of).lock_owned().await;
         blocking(move || writer.add(lines)).await
     }

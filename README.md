@@ -3,7 +3,7 @@
 The logs of marshalyard: it keeps what functions and components write, and shows it to those who may read it.
 
 It is being built, in the order that the [design](https://marshalyard.github.io/docs/design/logbook.html#delivery-order)
-says. So far it stores lines, takes them in from components and answers questions about them. No component sends yet.
+says. So far it stores lines, takes them in from components and answers questions about them. roundhouse sends what functions print.
 
 ## Run
 
@@ -30,6 +30,11 @@ things that it owns.
 | `text` | `timeout` | lines that contain this, as it is |
 | `level`, `call`, `trace`, `event` | | exactly this |
 | `limit` | `200` | at most 1,000 |
+| `follow` | | go on with the lines that come; not with `until` |
+
+With `follow`, the answer goes on with each line as it is stored, and an empty line every 15 s shows that the
+connection lives. It ends if the permission to read is taken away. A follower that reads too slowly gets a line that says
+how many are missing. At most 10 follow a tenant at once, and 100 in all; more get `429`.
 
 Reading needs `logbook:SearchLines` on the thing itself, such as `roundhouse:shop:function/resize`. The answer is one JSON
 object per line of text. The header `logbook-left-out` says that there are lines that you may not read, and
