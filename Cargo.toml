@@ -1,0 +1,23 @@
+[package]
+name = "logbook"
+# A placeholder: the version is the git tag.
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "The logs of functions and components, kept in a store of its own."
+repository = "https://github.com/marshalyard/logbook"
+readme = "README.md"
+keywords = ["logs", "serverless"]
+publish = false
+
+[dependencies]
+telegraph = { git = "https://github.com/marshalyard/telegraph", tag = "v0.17.0" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+strip = true
