@@ -23,6 +23,7 @@ things that it owns.
 | `GET /v1/lines` | lines about the installation |
 | `GET /v1/tenants/{tenant}/lines/about` | what has lines, and since when |
 | `GET /v1/tenants/{tenant}/lines/usage` | used today, the allowance, the disk used, and lines dropped |
+| `POST /v1/tenants/{tenant}/lines/delete` | [removes lines](#delete-lines), such as ones with a password |
 
 | Parameter | Example | |
 |---|---|---|
@@ -36,6 +37,21 @@ things that it owns.
 Seeing what was used needs `logbook:SearchLines` on `logbook:<tenant>:usage`, which `admin` and `developer` cover.
 
 A tenant that is deleted in stationmaster has its lines removed, and no more of them are taken.
+
+### Delete lines
+
+```sh
+curl -X POST -H "Marshalyard-Token: $TOKEN" \
+  "http://localhost:8030/v1/tenants/shop/lines/delete?about=function/resize&since=10m&until=2026-12-30T15:05:00Z"
+```
+
+All of `about`, `since` and `until` have to be said, and `about` is one thing. It takes `logbook:DeleteLines` on it,
+which `admin` covers. The lines are written out of the files, and are not taken again if the sender sends them again.
+logbook writes down who deleted how many, on standard error and among the lines of that thing.
+
+A password that was printed still has to be changed: someone may have read it, and it can be in `docker logs`, in a
+backup with logs, or in a file that logbook set aside as damaged. A line that was on its way arrives afterwards, so look
+again.
 
 ### Limits
 

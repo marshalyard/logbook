@@ -94,9 +94,13 @@ impl Logbook {
 
     /// Lets `who` read the lines about `resources`.
     async fn allow(&mut self, who: &str, resources: &[&str]) {
+        self.grant(who, &["logbook:SearchLines"], resources).await;
+    }
+
+    async fn grant(&mut self, who: &str, actions: &[&str], resources: &[&str]) {
         let policy = format!("{}-reads", who.replace(":account/", ":policy/"));
         let content = json!({"policy": {"applies_to": "holders", "statements": [
-            {"effect": "allow", "actions": ["logbook:SearchLines"], "resources": resources}]}});
+            {"effect": "allow", "actions": actions, "resources": resources}]}});
         let station = self.station();
         station.set(&policy, &serde_json::from_value(content).unwrap());
         let mut entry = signs(&station.identity(who), &[]);
@@ -410,6 +414,85 @@ async fn a_deleted_tenant_has_no_lines_and_gets_none() {
     assert!(!folder.exists());
     let other = logbook.get("/v1/tenants/shop2/lines", theirs).await;
     assert_eq!(other.texts(), ["theirs", "more"]);
+}
+
+const ADMIN: &str = "stationmaster:shop:account/admin";
+const RANGE: &str = "since=10m&until=2099-01-01T00:00:00Z";
+
+/// Asks to delete lines of `shop`.
+async fn delete(logbook: &mut Logbook, who: &str, parameters: &str) -> Answer {
+    let path = format!("/v1/tenants/shop/lines/delete?{parameters}");
+    logbook.ask(Method::POST, &path, Some(who)).await
+}
+
+#[tokio::test]
+async fn lines_are_deleted_by_those_who_may_and_that_is_written_down() {
+    let mut logbook = Logbook::start(true).await;
+    logbook.allow(DEV, &["roundhouse:shop:*"]).await;
+    let both = ["logbook:SearchLines", "logbook:DeleteLines"];
+    logbook.grant(ADMIN, &both, &[RESIZE]).await;
+    let theirs = "stationmaster:shop2:account/admin";
+    logbook.grant(theirs, &both, &["roundhouse:shop2:*"]).await;
+    let roundhouse = logbook.component(ROUNDHOUSE).await;
+    send(&roundhouse, &[(RESIZE, "hunter2"), (SEND, "sent")]).await;
+
+    // To read is not to delete, and another tenant's admin is nobody here.
+    let asked = format!("about=function/resize&{RANGE}");
+    for who in [DEV, theirs] {
+        let refused = delete(&mut logbook, who, &asked).await;
+        assert_eq!(refused.status, 403, "{who}: {}", refused.text);
+    }
+    // Nor does the answer say what there is.
+    for thing in ["function/send", "function/none"] {
+        let asked = format!("about={thing}&{RANGE}");
+        let refused = delete(&mut logbook, ADMIN, &asked).await;
+        assert_eq!(refused.status, 403, "{thing}: {}", refused.text);
+    }
+    let lines = logbook.get("/v1/tenants/shop/lines", DEV).await;
+    assert_eq!(lines.texts(), ["hunter2", "sent"]);
+
+    let done = delete(&mut logbook, ADMIN, &asked).await;
+    assert_eq!(done.status, 200, "{}", done.text);
+    assert_eq!(done.lines[0]["deleted"], 1);
+    let lines = logbook.get("/v1/tenants/shop/lines", DEV).await;
+    let texts = lines.texts();
+    assert_eq!(texts[0], "sent");
+    assert!(texts[1].starts_with("1 line from "), "{texts:?}");
+    assert!(
+        texts[1].ends_with(&format!(" was deleted by {ADMIN}")),
+        "{texts:?}"
+    );
+    assert_eq!(lines.lines[1]["about"], RESIZE);
+    assert_eq!(lines.lines[1]["from"], "logbook");
+}
+
+#[tokio::test]
+async fn what_to_delete_has_to_be_said_in_full() {
+    let mut logbook = Logbook::start(true).await;
+    logbook
+        .grant(ADMIN, &["logbook:*"], &["roundhouse:shop:*"])
+        .await;
+    let roundhouse = logbook.component(ROUNDHOUSE).await;
+    send(&roundhouse, &[(RESIZE, "stays")]).await;
+    for asked in [
+        "about=function/resize",
+        "about=function/resize&since=1h",
+        "about=function/resize&until=2099-01-01T00:00:00Z",
+        RANGE,
+        &format!("about=function/*&{RANGE}"),
+        &format!("about=function/resize&{RANGE}&text=stays"),
+    ] {
+        let refused = delete(&mut logbook, ADMIN, asked).await;
+        assert_eq!(refused.status, 400, "{asked}: {}", refused.text);
+    }
+    let path = format!("/v1/tenants/shop/lines/delete?about=function/resize&{RANGE}");
+    assert_eq!(
+        logbook.ask(Method::GET, &path, Some(ADMIN)).await.status,
+        405
+    );
+    assert_eq!(logbook.ask(Method::POST, &path, None).await.status, 401);
+    let lines = logbook.get("/v1/tenants/shop/lines", ADMIN).await;
+    assert_eq!(lines.texts(), ["stays"]);
 }
 
 /// An answer that goes on.

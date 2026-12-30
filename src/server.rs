@@ -26,8 +26,8 @@ use tokio::sync::{mpsc, watch};
 use crate::config::Config;
 use crate::follow::{self, Followers, Stream};
 use crate::intake;
-use crate::query::{now, shown, Asked};
-use crate::store::{About, Allowance, Found, Line, Owner, Store, Time};
+use crate::query::{now, shown, Asked, Deletion};
+use crate::store::{About, Allowance, Found, Level, Line, Owner, Store, Time};
 
 const MAX_CONNECTIONS: usize = 128;
 /// The most of one request that sends lines.
@@ -38,6 +38,7 @@ const SYNC_EVERY: Duration = Duration::from_secs(1);
 /// How often what is over is sealed, and what is too old removed.
 const TIDY_EVERY: Duration = Duration::from_secs(60);
 const READ: &str = "logbook:SearchLines";
+const DELETE: &str = "logbook:DeleteLines";
 
 pub struct Server {
     listener: TcpListener,
@@ -289,6 +290,12 @@ impl Shared {
             }
             None => (Owner::Installation, path.strip_prefix("/v1/").unwrap_or("")),
         };
+        if rest == "lines/delete" && matches!(owner, Owner::Tenant(_)) {
+            return match *request.method() {
+                Method::POST => self.delete(&owner, request).await,
+                _ => allowed_only("POST"),
+            };
+        }
         if !matches!(rest, "lines" | "lines/about" | "lines/usage") {
             return nothing();
         }
@@ -362,8 +369,98 @@ impl Shared {
         answer(StatusCode::OK, "{}")
     }
 
+    async fn delete(&self, owner: &Owner, mut request: Request<Incoming>) -> Reply {
+        let caller = match self.caller(&mut request) {
+            Ok(caller) => caller,
+            Err(refusal) => return refusal,
+        };
+        let parameters = request.uri().query().unwrap_or("");
+        let asked = match Deletion::read(parameters, now()) {
+            Ok(asked) => asked,
+            Err(problem) => return answer(StatusCode::BAD_REQUEST, &problem),
+        };
+        let about = match self.store.about(owner).await {
+            Ok(about) => about,
+            Err(problem) => return unreadable(&problem),
+        };
+        let things: Vec<_> = about
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| asked.takes(name))
+            .collect();
+        // Whoever may not delete is told the same, whether there is such a thing or not.
+        let refused = if things.is_empty() {
+            let Owner::Tenant(tenant) = owner else {
+                return nothing();
+            };
+            let all = format!("logbook:{}:lines", tenant.as_str());
+            !self.may(caller.as_ref(), DELETE, &all)
+        } else {
+            !things
+                .iter()
+                .all(|name| self.may(caller.as_ref(), DELETE, name))
+        };
+        if refused {
+            let text = "you may not delete these lines";
+            return answer(StatusCode::FORBIDDEN, text);
+        }
+        let by = caller.as_ref().map_or("someone", Name::as_str);
+        let mut deleted = 0;
+        for name in things {
+            let gone = self
+                .store
+                .delete_lines(owner, &name, asked.since, asked.until)
+                .await;
+            let gone = match gone {
+                Ok(gone) => gone,
+                Err(problem) => {
+                    eprintln!("warning: {by} could not delete all lines about {name}: {problem}");
+                    let text = "not all of them could be deleted; logbook's own log says why";
+                    return answer(StatusCode::INTERNAL_SERVER_ERROR, text);
+                }
+            };
+            deleted += gone;
+            self.write_down(owner, name, by, gone, &asked).await;
+        }
+        json_answer(StatusCode::OK, &json!({ "deleted": deleted }))
+    }
+
+    /// Says who deleted lines, on standard error, and among the lines of the thing if any went.
+    async fn write_down(&self, owner: &Owner, about: About, by: &str, gone: u64, asked: &Deletion) {
+        let what = match gone {
+            1 => "1 line".into(),
+            _ => format!("{gone} lines"),
+        };
+        let was = if gone == 1 { "was" } else { "were" };
+        let (from, to) = (shown(asked.since), shown(asked.until));
+        let text = format!("{what} from {from} to {to} {was} deleted by {by}");
+        eprintln!("{about}: {text}");
+        if gone == 0 {
+            return;
+        }
+        let time = now();
+        let line = Line {
+            time,
+            // The time tells these lines apart.
+            number: time,
+            level: Some(Level::Warn),
+            from: "logbook".into(),
+            text,
+            ..Line::default()
+        };
+        let lines = vec![(about, line)];
+        match self.store.add_within(owner, lines, Allowance::NONE).await {
+            Ok(added) => self.followers.hand_on(owner, added.lines),
+            Err(problem) => eprintln!("warning: cannot write that down: {problem}"),
+        }
+    }
+
     /// Whether the caller may read about `name`.
     fn may_read(&self, caller: Option<&Name>, name: &str) -> bool {
+        self.may(caller, READ, name)
+    }
+
+    fn may(&self, caller: Option<&Name>, action: &str, name: &str) -> bool {
         let (Some(guard), Some(caller)) = (&self.guard, caller) else {
             return true;
         };
@@ -372,7 +469,7 @@ impl Shared {
         };
         let ask = Ask {
             caller,
-            action: READ,
+            action,
             resource: &resource,
             facts: &[],
         };

@@ -158,7 +158,7 @@ impl Writer {
                 format!("{} is damaged", path.display()),
             ));
         }
-        part::write(&path.with_extension("part"), lines)?;
+        part::write(&path.with_extension("part"), lines, &[])?;
         self.open.remove(day);
         fs::remove_file(&path)?;
         sync_dir(path.parent().expect("the file is in a folder"))
@@ -302,6 +302,31 @@ impl Writer {
         Ok(())
     }
 
+    /// Removes the lines about one thing from `since` to `until`, and says how many there were.
+    /// They are not taken again if they are sent again.
+    pub(super) fn delete_lines(
+        &mut self,
+        about: &str,
+        since: Time,
+        until: Time,
+    ) -> io::Result<u64> {
+        let (first, last) = (day_name(since / DAY), day_name(until / DAY));
+        let mut removed = 0;
+        for day in folders(&self.folder)? {
+            if day < first || day > last {
+                continue;
+            }
+            // A part is written as a whole, so it can be written anew without some.
+            self.seal(&day)?;
+            let (parts, _) = day_files(&self.folder.join(&day))?;
+            for path in parts {
+                removed += delete_from(&path, about, since, until)?;
+            }
+        }
+        self.things = None;
+        Ok(removed)
+    }
+
     /// Removes every line, and takes none from now on.
     pub(super) fn delete(&mut self) -> io::Result<()> {
         self.deleted = true;
@@ -331,6 +356,41 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+/// Writes the part anew without these lines, if it has any of them.
+fn delete_from(path: &Path, about: &str, since: Time, until: Time) -> io::Result<u64> {
+    // What cannot be read cannot be said to be without them.
+    let damaged = || {
+        let text = format!("{} is damaged or of a newer logbook", path.display());
+        io::Error::new(io::ErrorKind::InvalidData, text)
+    };
+    let part = Part::open(path).map_err(|problem| match problem {
+        Problem::Io(problem) => problem,
+        Problem::Damaged | Problem::Newer => damaged(),
+    })?;
+    let may_have = part
+        .blocks
+        .iter()
+        .any(|block| block.about == about && block.first <= until && block.last >= since);
+    if !may_have {
+        return Ok(0);
+    }
+    let mut kept = Vec::new();
+    let mut removed = 0;
+    for block in &part.blocks {
+        for line in part.lines(block, |_| true)?.ok_or_else(damaged)? {
+            if block.about == about && (since..=until).contains(&line.time) {
+                removed += 1;
+            } else {
+                kept.push((block.about.clone(), line));
+            }
+        }
+    }
+    if removed > 0 {
+        part::write(path, kept, &part.runs)?;
+    }
+    Ok(removed)
 }
 
 /// The bytes that the files in `folder` and below it take.

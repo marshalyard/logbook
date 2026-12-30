@@ -317,3 +317,64 @@ async fn many_can_write_and_read_at_once() {
     }
     assert_eq!(texts(&store, &shop(), &everything()).await.len(), 400);
 }
+
+#[tokio::test]
+async fn deleted_lines_are_gone_and_the_rest_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let send =
+        |number, time, text: &str| (About::from("function/send"), line(number, time, text).1);
+    // Yesterday's are sealed, today's are in the open file.
+    let yesterday = vec![
+        line(1, NOON - DAY, "password hunter2, yesterday"),
+        send(2, NOON - DAY, "send, yesterday"),
+    ];
+    store.add(&shop(), yesterday).await.unwrap();
+    store.seal(&shop(), NOON).await.unwrap();
+    let today = vec![
+        line(3, NOON, "password hunter2, today"),
+        line(4, NOON + SECOND, "after the range"),
+        send(5, NOON, "send, today"),
+    ];
+    store.add(&shop(), today.clone()).await.unwrap();
+
+    let gone = store
+        .delete_lines(&shop(), "function/resize", NOON - DAY, NOON)
+        .await;
+    assert_eq!(gone.unwrap(), 2);
+    let kept = ["send, yesterday", "send, today", "after the range"];
+    assert_eq!(texts(&store, &shop(), &everything()).await, kept);
+    for path in files(dir.path()) {
+        let bytes = fs::read(&path).unwrap();
+        assert!(!bytes.windows(7).any(|part| part == b"hunter2"), "{path:?}");
+    }
+
+    // The sender may send them again, also after a restart. They stay deleted.
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.add(&shop(), today).await.unwrap(), 0);
+    assert_eq!(texts(&store, &shop(), &everything()).await, kept);
+}
+
+#[tokio::test]
+async fn a_thing_whose_lines_are_all_deleted_has_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let first = vec![line(1, NOON, "a secret")];
+    store.add(&shop(), first.clone()).await.unwrap();
+    let gone = store
+        .delete_lines(&shop(), "function/resize", 0, u64::MAX)
+        .await;
+    assert_eq!(gone.unwrap(), 1);
+    assert_eq!(store.about(&shop()).await.unwrap(), []);
+    // Also when the part has nothing left in it.
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.add(&shop(), first).await.unwrap(), 0);
+    assert_eq!(store.damaged(), 0);
+    // Nothing to delete is no problem.
+    let gone = store
+        .delete_lines(&shop(), "function/resize", 0, u64::MAX)
+        .await;
+    assert_eq!(gone.unwrap(), 0);
+}

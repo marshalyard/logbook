@@ -223,6 +223,19 @@ impl Store {
         blocking(move || about(&dir, &of)).await
     }
 
+    /// Removes the lines about one thing from `since` to `until`, and says how many there were.
+    pub async fn delete_lines(
+        &self,
+        of: &Owner,
+        about: &str,
+        since: Time,
+        until: Time,
+    ) -> io::Result<u64> {
+        let mut writer = self.writer(of).lock_owned().await;
+        let about = about.to_string();
+        blocking(move || writer.delete_lines(&about, since, until)).await
+    }
+
     /// Removes every line of an owner that was deleted, and takes none of it from now on, until
     /// the store is opened again.
     pub async fn delete(&self, of: &Owner) -> io::Result<()> {

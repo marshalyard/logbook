@@ -13,6 +13,46 @@ const USUAL: usize = 200;
 const SINCE: Duration = Duration::from_secs(60 * 60);
 const SECOND: Time = 1_000_000_000;
 
+/// Which lines to delete: those about one thing between two times. All of it has to be said, as
+/// nothing brings them back.
+pub struct Deletion {
+    /// The name of the thing, whole or what follows the tenant.
+    pub about: String,
+    pub since: Time,
+    pub until: Time,
+}
+
+impl Deletion {
+    /// Reads what follows the `?`, or says what is wrong with it.
+    pub fn read(parameters: &str, now: Time) -> Result<Self, String> {
+        let mut said: Vec<&str> = parameters
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| pair.split_once('=').map_or(pair, |(name, _)| name))
+            .collect();
+        said.sort_unstable();
+        if said != ["about", "since", "until"] {
+            return Err("say `about`, `since` and `until`, once each, and nothing else".into());
+        }
+        let asked = Asked::read(parameters, now)?;
+        let about = asked.about.unwrap_or_default();
+        if about.contains('*') {
+            return Err("lines are deleted about one thing, so `about` has no `*`".into());
+        }
+        Ok(Self {
+            about,
+            since: asked.query.since,
+            until: asked.query.until,
+        })
+    }
+
+    /// Whether the thing called `name` is the one that is meant.
+    pub fn takes(&self, name: &str) -> bool {
+        let short = name.splitn(3, ':').last().unwrap_or(name);
+        self.about == name || self.about == short
+    }
+}
+
 /// Which things, and what of their lines.
 pub struct Asked {
     /// The name of one thing, or the start of names before a `*`.

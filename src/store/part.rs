@@ -74,9 +74,15 @@ impl From<io::Error> for Problem {
 }
 
 /// Writes the lines to `path` as a part. It is there as a whole or not at all.
-pub(super) fn write(path: &Path, mut lines: Vec<(About, Line)>) -> io::Result<()> {
+///
+/// `seen` are runs of lines that are not here any more, so that those are still not taken again.
+pub(super) fn write(
+    path: &Path,
+    mut lines: Vec<(About, Line)>,
+    seen: &[([u8; 16], u64)],
+) -> io::Result<()> {
     lines.sort_by(|(a, x), (b, y)| (a, x.time, x.run, x.number).cmp(&(b, y.time, y.run, y.number)));
-    let mut runs: BTreeMap<[u8; 16], u64> = BTreeMap::new();
+    let mut runs: BTreeMap<[u8; 16], u64> = seen.iter().copied().collect();
     for (_, line) in &lines {
         let highest = runs.entry(line.run).or_insert(line.number);
         *highest = line.number.max(*highest);
