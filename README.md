@@ -35,6 +35,8 @@ things that it owns.
 
 Seeing what was used needs `logbook:SearchLines` on `logbook:<tenant>:usage`, which `admin` and `developer` cover.
 
+A tenant that is deleted in stationmaster has its lines removed, and no more of them are taken.
+
 ### Limits
 
 Each tenant has 100 MiB of text a day, of which one function may use half and a tenth is kept for errors. Above that,

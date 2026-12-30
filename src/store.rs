@@ -223,6 +223,13 @@ impl Store {
         blocking(move || about(&dir, &of)).await
     }
 
+    /// Removes every line of an owner that was deleted, and takes none of it from now on, until
+    /// the store is opened again.
+    pub async fn delete(&self, of: &Owner) -> io::Result<()> {
+        let mut writer = self.writer(of).lock_owned().await;
+        blocking(move || writer.delete()).await
+    }
+
     /// Removes every line of the owner.
     pub async fn remove_all(&self, of: &Owner) -> io::Result<()> {
         let mut writer = self.writer(of).lock_owned().await;

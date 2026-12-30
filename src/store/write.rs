@@ -27,6 +27,8 @@ pub(super) struct Writer {
     used: HashMap<String, Used>,
     /// The things that have lines. Read when first needed, and again after days are removed.
     things: Option<HashSet<About>>,
+    /// The owner was deleted, so nothing is written any more.
+    deleted: bool,
 }
 
 struct Open {
@@ -46,6 +48,7 @@ impl Writer {
             open: HashMap::new(),
             used: HashMap::new(),
             things: None,
+            deleted: false,
         }
     }
 
@@ -167,6 +170,9 @@ impl Writer {
     }
 
     pub(super) fn add(&mut self, lines: Vec<(About, Line)>, room: Allowance) -> io::Result<Added> {
+        if self.deleted {
+            return Ok(Added::default());
+        }
         let added = self.add_counted(lines, room);
         if added.is_err() {
             // What was counted was not all written.
@@ -294,6 +300,12 @@ impl Writer {
             open.unsynced = false;
         }
         Ok(())
+    }
+
+    /// Removes every line, and takes none from now on.
+    pub(super) fn delete(&mut self) -> io::Result<()> {
+        self.deleted = true;
+        self.remove_all()
     }
 
     pub(super) fn remove_all(&mut self) -> io::Result<()> {

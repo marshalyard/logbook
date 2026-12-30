@@ -22,7 +22,7 @@ struct Logbook {
     url: String,
     client: Http,
     station: Option<Stationmaster>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     stop: Option<oneshot::Sender<()>>,
     running: tokio::task::JoinHandle<()>,
 }
@@ -82,7 +82,7 @@ impl Logbook {
             url,
             client: client::http(false).unwrap().0,
             station,
-            _dir: dir,
+            dir,
             stop: Some(stop),
             running,
         }
@@ -384,6 +384,32 @@ async fn what_was_used_is_told_to_those_who_may() {
     logbook.allow(other, &[RESIZE]).await;
     let refused = logbook.get("/v1/tenants/shop/lines/usage", other).await;
     assert_eq!(refused.status, 403, "{}", refused.text);
+}
+
+#[tokio::test]
+async fn a_deleted_tenant_has_no_lines_and_gets_none() {
+    let mut logbook = Logbook::start(true).await;
+    logbook.allow(DEV, &[RESIZE]).await;
+    let theirs = "stationmaster:shop2:account/dev";
+    let resize2 = "roundhouse:shop2:function/resize";
+    logbook.allow(theirs, &[resize2]).await;
+    let roundhouse = logbook.component(ROUNDHOUSE).await;
+    send(&roundhouse, &[(RESIZE, "ours"), (resize2, "theirs")]).await;
+    let folder = logbook.dir.path().join("data/tenants/shop");
+    assert!(folder.exists());
+
+    logbook.station().delete_tenant("shop");
+    logbook.station().settled().await;
+    let start = std::time::Instant::now();
+    while folder.exists() {
+        assert!(start.elapsed() < Duration::from_secs(20), "still there");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Late lines are not taken.
+    send(&roundhouse, &[(RESIZE, "late"), (resize2, "more")]).await;
+    assert!(!folder.exists());
+    let other = logbook.get("/v1/tenants/shop2/lines", theirs).await;
+    assert_eq!(other.texts(), ["theirs", "more"]);
 }
 
 /// An answer that goes on.

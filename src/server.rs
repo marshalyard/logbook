@@ -15,6 +15,7 @@ use hyper::body::Incoming;
 use serde_json::{json, Map, Value};
 use telegraph::access::Ask;
 use telegraph::connection::Times;
+use telegraph::deletion::Deletions;
 use telegraph::guard::Guard;
 use telegraph::identity::{take, Name};
 use telegraph::metrics::Text;
@@ -47,6 +48,8 @@ struct Shared {
     store: Store,
     /// Without one, everybody may do everything, and only this machine can ask.
     guard: Option<Guard>,
+    /// The tenants that stationmaster says were deleted.
+    deletions: Deletions,
     config: Config,
     over_allowance: AtomicU64,
     over_things: AtomicU64,
@@ -69,9 +72,11 @@ impl Server {
         let store = tokio::task::spawn_blocking(move || Store::open(&dir))
             .await
             .map_err(io::Error::other)??;
+        let deletions = Deletions::default();
         let guard = match &config.stationmaster {
             Some(settings) => {
-                let opened = Guard::open("logbook", settings, &config.storage, Times::default());
+                let (storage, times) = (&config.storage, Times::default());
+                let opened = Guard::open_removing("logbook", settings, storage, times, &deletions);
                 let (guard, follow) = opened.await?;
                 tokio::spawn(follow);
                 let me = guard.identity();
@@ -100,6 +105,7 @@ impl Server {
             shared: Arc::new(Shared {
                 store,
                 guard,
+                deletions,
                 config: config.clone(),
                 over_allowance: AtomicU64::new(0),
                 over_things: AtomicU64::new(0),
@@ -120,6 +126,7 @@ impl Server {
     pub async fn run_until(self, stop: impl Future<Output = ()>) {
         let shared = self.shared;
         let upkeep = tokio::spawn(upkeep(shared.clone()));
+        let removing = tokio::spawn(remove_deleted(shared.clone()));
         let handled = shared.clone();
         let stopping = shared.stopping.clone();
         let stop = async move {
@@ -132,8 +139,30 @@ impl Server {
         })
         .await;
         upkeep.abort();
+        removing.abort();
         if let Err(problem) = shared.store.sync().await {
             eprintln!("warning: cannot keep the last lines: {problem}");
+        }
+    }
+}
+
+/// Removes the lines of each tenant that was deleted.
+async fn remove_deleted(shared: Arc<Shared>) {
+    loop {
+        shared.deletions.asked().await;
+        for tenant in shared.deletions.wanted() {
+            // No tenant of another name has lines here.
+            let removed = match Owner::tenant(&tenant) {
+                Some(owner) => shared.store.delete(&owner).await,
+                None => Ok(()),
+            };
+            match removed {
+                Ok(()) => shared.deletions.done(&tenant),
+                Err(problem) => {
+                    eprintln!("warning: cannot remove the lines of {tenant}: {problem}");
+                    shared.deletions.failed(&tenant, &problem.to_string());
+                }
+            }
         }
     }
 }
