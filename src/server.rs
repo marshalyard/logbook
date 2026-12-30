@@ -32,7 +32,7 @@ const WITHIN: Duration = Duration::from_secs(30);
 const SYNC_EVERY: Duration = Duration::from_secs(1);
 /// How often what is over is sealed, and what is too old removed.
 const TIDY_EVERY: Duration = Duration::from_secs(60);
-const READ: &str = "logbook:ReadLines";
+const READ: &str = "logbook:SearchLines";
 
 pub struct Server {
     listener: TcpListener,

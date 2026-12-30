@@ -31,7 +31,7 @@ things that it owns.
 | `level`, `call`, `trace`, `event` | | exactly this |
 | `limit` | `200` | at most 1,000 |
 
-Reading needs `logbook:ReadLines` on the thing itself, such as `roundhouse:shop:function/resize`. The answer is one JSON
+Reading needs `logbook:SearchLines` on the thing itself, such as `roundhouse:shop:function/resize`. The answer is one JSON
 object per line of text. The header `logbook-left-out` says that there are lines that you may not read, and
 `logbook-incomplete` that some are missing because something is damaged.
 

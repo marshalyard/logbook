@@ -88,7 +88,7 @@ impl Logbook {
     async fn allow(&mut self, who: &str, resources: &[&str]) {
         let policy = format!("{}-reads", who.replace(":account/", ":policy/"));
         let content = json!({"policy": {"applies_to": "holders", "statements": [
-            {"effect": "allow", "actions": ["logbook:ReadLines"], "resources": resources}]}});
+            {"effect": "allow", "actions": ["logbook:SearchLines"], "resources": resources}]}});
         let station = self.station();
         station.set(&policy, &serde_json::from_value(content).unwrap());
         let mut entry = signs(&station.identity(who), &[]);
