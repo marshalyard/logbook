@@ -41,9 +41,19 @@ pub struct Line {
     pub text: String,
 }
 
+/// A line as an open file has it: what it is about, then the line.
 pub(super) fn encode(about: &About, line: &Line) -> Vec<u8> {
     let mut into = Vec::with_capacity(64 + about.len() + line.text.len());
-    string(&mut into, about, MOST_NAME);
+    encode_about(&mut into, about);
+    encode_line(&mut into, line);
+    into
+}
+
+pub(super) fn encode_about(into: &mut Vec<u8>, about: &About) {
+    string(into, about, MOST_NAME);
+}
+
+pub(super) fn encode_line(into: &mut Vec<u8>, line: &Line) {
     into.extend(line.time.to_le_bytes());
     into.extend(line.number.to_le_bytes());
     into.extend(line.run);
@@ -53,36 +63,64 @@ pub(super) fn encode(about: &About, line: &Line) -> Vec<u8> {
     let level = level.map_or(0, |at| u8::try_from(at + 1).expect("there are five"));
     let cut = line.cut || line.text.len() > MOST_TEXT;
     into.push(level | if cut { CUT } else { 0 });
-    string(&mut into, &line.from, MOST_NAME);
+    string(into, &line.from, MOST_NAME);
     for optional in [&line.call, &line.trace, &line.event] {
-        string(&mut into, optional.as_deref().unwrap_or(""), MOST_NAME);
+        string(into, optional.as_deref().unwrap_or(""), MOST_NAME);
     }
-    string(&mut into, &line.text, MOST_TEXT);
-    into
+    string(into, &line.text, MOST_TEXT);
 }
 
-/// `None` if the bytes are not a line.
+/// `None` if the bytes are not a line of an open file.
 pub(super) fn decode(mut from: &[u8]) -> Option<(About, Line)> {
-    let from = &mut from;
-    let about = text(from)?;
+    let about = text(&mut from)?;
+    let line = decode_line(&mut from)?;
+    from.is_empty().then_some((about, line))
+}
+
+/// Takes one line from the start of `from`.
+pub(super) fn decode_line(from: &mut &[u8]) -> Option<Line> {
+    decode_line_if(from, |_| true)?
+}
+
+/// Takes one line from the start of `from`, and gives it only if `wanted` takes its text. Building
+/// a line costs far more than looking at its text, and a search drops most of them.
+pub(super) fn decode_line_if(
+    from: &mut &[u8],
+    wanted: impl Fn(&str) -> bool,
+) -> Option<Option<Line>> {
     let time = u64::from_le_bytes(take(from)?);
     let number = u64::from_le_bytes(take(from)?);
     let run = take(from)?;
     let [flags] = take(from)?;
     let level = usize::from(flags & 7).checked_sub(1);
-    let line = Line {
+    let (component, call, trace, event, body) = (
+        borrowed(from)?,
+        borrowed(from)?,
+        borrowed(from)?,
+        borrowed(from)?,
+        borrowed(from)?,
+    );
+    if !wanted(body) {
+        return Some(None);
+    }
+    let there = |value: &str| (!value.is_empty()).then(|| value.to_string());
+    Some(Some(Line {
         time,
         number,
         run,
         level: level.and_then(|at| LEVELS.get(at).copied()),
         cut: flags & CUT != 0,
-        from: text(from)?,
-        call: Some(text(from)?).filter(|call| !call.is_empty()),
-        trace: Some(text(from)?).filter(|trace| !trace.is_empty()),
-        event: Some(text(from)?).filter(|event| !event.is_empty()),
-        text: text(from)?,
-    };
-    from.is_empty().then_some((about, line))
+        from: component.into(),
+        call: there(call),
+        trace: there(trace),
+        event: there(event),
+        text: body.into(),
+    }))
+}
+
+/// The bit of a level in a set of them.
+pub(super) fn level_bit(level: Level) -> u8 {
+    1 << LEVELS.iter().position(|&l| l == level).unwrap_or(0)
 }
 
 fn string(into: &mut Vec<u8>, text: &str, most: usize) {
@@ -95,15 +133,19 @@ fn string(into: &mut Vec<u8>, text: &str, most: usize) {
     into.extend(&text.as_bytes()[..end]);
 }
 
-fn take<const N: usize>(from: &mut &[u8]) -> Option<[u8; N]> {
+pub(super) fn take<const N: usize>(from: &mut &[u8]) -> Option<[u8; N]> {
     let (taken, rest) = from.split_first_chunk()?;
     *from = rest;
     Some(*taken)
 }
 
-fn text(from: &mut &[u8]) -> Option<String> {
+pub(super) fn text(from: &mut &[u8]) -> Option<String> {
+    borrowed(from).map(String::from)
+}
+
+fn borrowed<'a>(from: &mut &'a [u8]) -> Option<&'a str> {
     let length = usize::from(u16::from_le_bytes(take(from)?));
     let (taken, rest) = from.split_at_checked(length)?;
     *from = rest;
-    String::from_utf8(taken.to_vec()).ok()
+    std::str::from_utf8(taken).ok()
 }

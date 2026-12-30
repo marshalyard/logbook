@@ -11,11 +11,13 @@ ignore = []
 [licenses]
 version = 2
 allow = [
+    # zstd, the C library
+    "BSD-2-Clause",
     "MIT",
     "Apache-2.0",
     # target-lexicon, used by Cedar
     "Apache-2.0 WITH LLVM-exception",
-    # encoding_rs, used by the YAML parser
+    # encoding_rs, used by the YAML parser, and zstd
     "BSD-3-Clause",
     # foldhash, used by Cedar
     "Zlib",

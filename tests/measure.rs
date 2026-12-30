@@ -3,11 +3,14 @@
 //! ```sh
 //! cargo test --release --test measure -- --ignored --nocapture
 //! ```
+//!
+//! `LINES=7000000` measures with about 1 GiB of stored lines.
 
 use std::time::Instant;
 
 use logbook::store::{Line, Owner, Query, Store};
 
+/// Unless `LINES` says another number.
 const LINES: u64 = 200_000;
 /// As many as telegraph sends at once.
 const BATCH: u64 = 512;
@@ -43,17 +46,21 @@ async fn measure() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     let shop = Owner::tenant("shop").unwrap();
+    let lines = std::env::var("LINES").map_or(LINES, |lines| lines.parse().unwrap());
 
     let started = Instant::now();
-    for first in (0..LINES).step_by(usize::try_from(BATCH).unwrap()) {
-        let batch = (first..LINES.min(first + BATCH)).map(line).collect();
+    for first in (0..lines).step_by(usize::try_from(BATCH).unwrap()) {
+        let batch = (first..lines.min(first + BATCH)).map(line).collect();
         store.add(&shop, batch).await.unwrap();
     }
     store.sync().await.unwrap();
     let took = started.elapsed().as_secs_f64();
-    println!("taken in: {:.0} lines a second", LINES as f64 / took);
-    let text: usize = (0..LINES).map(|number| line(number).1.text.len()).sum();
+    println!("taken in: {:.0} lines a second", lines as f64 / took);
+    let text: usize = (0..lines).map(|number| line(number).1.text.len()).sum();
     println!("text: {:.1} MB", text as f64 / 1e6);
+    // What is left in the open file, as at the end of its day.
+    let tomorrow = line(lines).1.time + 86_400_000_000_000;
+    store.seal(&shop, tomorrow).await.unwrap();
     println!(
         "on disk: {:.1} MB",
         store.size(&shop).await.unwrap() as f64 / 1e6

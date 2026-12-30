@@ -12,8 +12,11 @@ keywords = ["logs", "serverless"]
 publish = false
 
 [dependencies]
+crc32c = "0.6"
 telegraph = { git = "https://github.com/marshalyard/telegraph", tag = "v0.17.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+# Parts are compressed with it. It builds the C library.
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

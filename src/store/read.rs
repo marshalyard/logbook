@@ -8,7 +8,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use telegraph::records::{self, Header};
 
+use super::filter;
 use super::line::{self, Line, MOST_STORED};
+use super::part::{Block, Part, Problem};
 use super::{About, Level, Owner, Time, MAGIC};
 
 pub(super) const DAY: Time = 86_400 * 1_000_000_000;
@@ -56,6 +58,7 @@ pub struct Found {
 pub fn search(store: &Path, of: &Owner, query: &Query) -> io::Result<Found> {
     let folder = of.folder(store);
     let (first, last) = (day_name(query.since / DAY), day_name(query.until / DAY));
+    let wanted = filter::wanted(query);
     let mut found = Vec::new();
     let mut incomplete = false;
     // From the newest day back, until there are enough.
@@ -66,17 +69,9 @@ pub fn search(store: &Path, of: &Owner, query: &Query) -> io::Result<Found> {
         if day > last {
             continue;
         }
-        let mut of_day = Vec::new();
-        for file in open_files(&folder.join(day))? {
-            incomplete |= !lines(&file, &mut |about, line| {
-                if query.takes(&about, &line) {
-                    of_day.push((about, line));
-                }
-            })?;
-        }
-        of_day.sort_by_key(|(_, line)| (line.time, line.run, line.number));
         let room = query.limit - found.len();
-        of_day.drain(..of_day.len().saturating_sub(room));
+        let (mut of_day, damaged) = search_day(&folder.join(day), query, &wanted, room)?;
+        incomplete |= damaged;
         of_day.append(&mut found);
         found = of_day;
     }
@@ -86,16 +81,127 @@ pub fn search(store: &Path, of: &Owner, query: &Query) -> io::Result<Found> {
     })
 }
 
+/// The newest `room` lines of a day that match, and whether something damaged was skipped.
+fn search_day(
+    day: &Path,
+    query: &Query,
+    wanted: &[u64],
+    room: usize,
+) -> io::Result<(Vec<(About, Line)>, bool)> {
+    let files = DayFiles::open(day)?;
+    let mut incomplete = files.unreadable;
+    let mut found = Vec::new();
+    for path in &files.open {
+        incomplete |= !lines(path, &mut |about, line| {
+            if query.takes(&about, &line) {
+                found.push((about, line));
+            }
+        })?;
+    }
+    keep_newest(&mut found, room);
+
+    let mut blocks = Vec::new();
+    for part in &files.parts {
+        let fits = |block: &&Block| {
+            block.first <= query.until
+                && block.last >= query.since
+                && query.about.contains(&block.about)
+                && query.level.is_none_or(|level| block.has_level(level))
+        };
+        blocks.extend(part.blocks.iter().filter(fits).map(|block| (part, block)));
+    }
+    // The newest first, so that the rest need not be read once there are enough.
+    blocks.sort_by_key(|(_, block)| std::cmp::Reverse(block.last));
+    for (part, block) in blocks {
+        let enough = found.len() >= room;
+        if enough
+            && found
+                .first()
+                .is_some_and(|(_, line)| block.last < line.time)
+        {
+            break;
+        }
+        if !part.may_have(block, wanted)? {
+            continue;
+        }
+        let text = |text: &str| query.text.as_deref().is_none_or(|part| text.contains(part));
+        let Some(lines) = part.lines(block, text)? else {
+            incomplete = true;
+            continue;
+        };
+        for line in lines {
+            if query.takes(&block.about, &line) {
+                found.push((block.about.clone(), line));
+            }
+        }
+        keep_newest(&mut found, room);
+    }
+    Ok((found, incomplete))
+}
+
+fn keep_newest(found: &mut Vec<(About, Line)>, most: usize) {
+    found.sort_by_key(|(_, line)| (line.time, line.run, line.number));
+    found.drain(..found.len().saturating_sub(most));
+}
+
+/// The files of a day as they were at one moment.
+struct DayFiles {
+    parts: Vec<Part>,
+    /// The open files that have no part yet.
+    open: Vec<PathBuf>,
+    /// A part is damaged or of a newer version.
+    unreadable: bool,
+}
+
+impl DayFiles {
+    fn open(day: &Path) -> io::Result<Self> {
+        // Listed again if a file is gone before it is opened, as sealing replaces one by another.
+        'again: loop {
+            let (parts, open) = day_files(day)?;
+            let mut files = Self {
+                parts: Vec::new(),
+                open: Vec::new(),
+                unreadable: false,
+            };
+            for path in &parts {
+                match Part::open(path) {
+                    Ok(part) => files.parts.push(part),
+                    Err(Problem::Damaged | Problem::Newer) => files.unreadable = true,
+                    Err(Problem::Io(problem)) if problem.kind() == io::ErrorKind::NotFound => {
+                        continue 'again;
+                    }
+                    Err(Problem::Io(problem)) => return Err(problem),
+                }
+            }
+            for path in open {
+                if parts.contains(&path.with_extension("part")) {
+                    continue;
+                }
+                if !path.exists() {
+                    continue 'again;
+                }
+                files.open.push(path);
+            }
+            return Ok(files);
+        }
+    }
+}
+
 /// The things that have lines, and since when.
 pub fn about(store: &Path, of: &Owner) -> io::Result<Vec<(About, Time)>> {
     let folder = of.folder(store);
     let mut since = BTreeMap::new();
+    let mut note = |about: &About, time: Time| {
+        let first = since.entry(about.clone()).or_insert(time);
+        *first = time.min(*first);
+    };
     for day in folders(&folder)? {
-        for file in open_files(&folder.join(day))? {
-            lines(&file, &mut |about, line| {
-                let first = since.entry(about).or_insert(line.time);
-                *first = line.time.min(*first);
-            })?;
+        let files = DayFiles::open(&folder.join(day))?;
+        for block in files.parts.iter().flat_map(|part| &part.blocks) {
+            note(&block.about, block.first);
+        }
+        for path in files.open {
+            lines(&path, &mut |about, line| note(&about, line.time))?;
         }
     }
     Ok(since.into_iter().collect())
@@ -103,7 +209,7 @@ pub fn about(store: &Path, of: &Owner) -> io::Result<Vec<(About, Time)>> {
 
 /// Hands each line of an open file to `visit`, up to one that is not all there yet. `false` if
 /// there is damage.
-fn lines(path: &Path, visit: &mut dyn FnMut(About, Line)) -> io::Result<bool> {
+pub(super) fn lines(path: &Path, visit: &mut dyn FnMut(About, Line)) -> io::Result<bool> {
     let file = match File::open(path) {
         Ok(file) => file,
         // Removed since it was listed.
@@ -161,8 +267,21 @@ pub(super) fn folders(folder: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-/// The open files of a day's folder, in order.
-pub(super) fn open_files(day: &Path) -> io::Result<Vec<PathBuf>> {
+/// The parts and the open files of a day's folder, each in order.
+pub(super) fn day_files(day: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let (mut parts, mut open) = (Vec::new(), Vec::new());
+    for path in files(day)? {
+        match path.extension().and_then(|extension| extension.to_str()) {
+            Some("part") => parts.push(path),
+            Some("open") => open.push(path),
+            _ => {}
+        }
+    }
+    Ok((parts, open))
+}
+
+/// Everything in a day's folder, in order. Nothing if it is not there.
+pub(super) fn files(day: &Path) -> io::Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(day) {
         Ok(entries) => entries,
         Err(problem) if problem.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -170,13 +289,7 @@ pub(super) fn open_files(day: &Path) -> io::Result<Vec<PathBuf>> {
     };
     let mut files = Vec::new();
     for entry in entries {
-        let path = entry?.path();
-        if path
-            .extension()
-            .is_some_and(|extension| extension == "open")
-        {
-            files.push(path);
-        }
+        files.push(entry?.path());
     }
     files.sort();
     Ok(files)

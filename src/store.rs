@@ -2,13 +2,17 @@
 //! lines. Nothing else touches these files.
 //!
 //! ```text
-//! tenants/shop/2026-12-30/000001.open
+//! tenants/shop/2026-12-30/000001.part
+//! tenants/shop/2026-12-30/000002.open
 //! installation/2026-12-30/000001.open
 //! ```
 //!
-//! An open file is one of [`telegraph::records`], with one record for each line.
+//! An open file is one of [`telegraph::records`], with one record for each line. When it is large, or
+//! its day is over, it is sealed into the part with the same number.
 
+mod filter;
 mod line;
+mod part;
 mod read;
 mod write;
 
@@ -114,6 +118,12 @@ impl Store {
             blocking(move || writer.sync()).await?;
         }
         Ok(())
+    }
+
+    /// Seals the open files of the days before that of `now`. To be called now and then.
+    pub async fn seal(&self, of: &Owner, now: Time) -> io::Result<()> {
+        let mut writer = self.writer(of).lock_owned().await;
+        blocking(move || writer.seal_before(now)).await
     }
 
     /// The newest lines that match, oldest of them first.
