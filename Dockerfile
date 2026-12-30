@@ -18,5 +18,6 @@ COPY --from=build /src/target/release/logbook /usr/local/bin/logbook
 # A volume mounted here takes this owner, so that it can be written to.
 COPY --from=build --chown=65532:65532 /data /var/lib/logbook
 USER 65532:65532
+EXPOSE 8030
 ENTRYPOINT ["/usr/local/bin/logbook"]
-CMD ["--help"]
+CMD ["run", "/etc/logbook/config.yaml"]

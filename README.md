@@ -3,9 +3,39 @@
 The logs of marshalyard: it keeps what functions and components write, and shows it to those who may read it.
 
 It is being built, in the order that the [design](https://marshalyard.github.io/docs/design/logbook.html#delivery-order)
-says. So far there is the store: writing, reading, and removing what is too old. Nothing sends lines to it yet.
+says. So far it stores lines, takes them in from components and answers questions about them. No component sends yet.
 
-## Read a store
+## Run
+
+```sh
+logbook run logbook.example.yaml
+```
+
+[logbook.example.yaml](logbook.example.yaml) has every setting.
+
+Components send their lines to `POST /v1/logs`, as [OpenTelemetry's logs](https://opentelemetry.io/docs/specs/otlp/)
+in JSON. telegraph does so when told where logbook is. With stationmaster, a component writes only about itself and the
+things that it owns.
+
+| Request | |
+|---|---|
+| `GET /v1/tenants/{tenant}/lines` | the newest lines of the tenant that match, oldest of them first |
+| `GET /v1/lines` | lines about the installation |
+| `GET /v1/tenants/{tenant}/lines/about` | what has lines, and since when |
+
+| Parameter | Example | |
+|---|---|---|
+| `about` | `function/resize` | one thing, or a start of names before `*` |
+| `since`, `until` | `1h`, `2026-12-30T15:04:05Z` | default: from an hour ago |
+| `text` | `timeout` | lines that contain this, as it is |
+| `level`, `call`, `trace`, `event` | | exactly this |
+| `limit` | `200` | at most 1,000 |
+
+Reading needs `logbook:ReadLines` on the thing itself, such as `roundhouse:shop:function/resize`. The answer is one JSON
+object per line of text. The header `logbook-left-out` says that there are lines that you may not read, and
+`logbook-incomplete` that some are missing because something is damaged.
+
+## Read a store without the server
 
 ```sh
 logbook read <folder> shop              # the newest 1000 lines of the tenant

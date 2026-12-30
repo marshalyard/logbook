@@ -1,13 +1,19 @@
-//! logbook: the logs of functions and components. So far it only reads its store.
+//! logbook: the logs of functions and components.
 
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, UNIX_EPOCH};
 
+use logbook::config::{self, Config};
+use logbook::server::Server;
 use logbook::store::{self, Owner, Query};
+use telegraph::process;
+use tokio::sync::oneshot;
 
 const USAGE: &str = "usage:
+  logbook run <config.yaml>
+  logbook check <config.yaml>
   logbook read <folder> <tenant> [<text>]
   logbook read <folder> --installation [<text>]
   logbook --version | --help";
@@ -27,6 +33,8 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             Ok(())
         }
+        ["check", path] => load(path).map(|_| println!("ok")),
+        ["run", path] => run(path),
         ["read", folder, of] => read(folder, of, None),
         ["read", folder, of, text] => read(folder, of, Some(text)),
         _ => {
@@ -41,6 +49,48 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn load(path: &str) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+    config::load(&text, &|name| std::env::var(name).ok())
+        .map_err(|problems| format!("{path}:\n{problems}"))
+}
+
+fn run(path: &str) -> Result<(), String> {
+    let config = load(path)?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let result = runtime.block_on(serve(config));
+    runtime.shutdown_background();
+    result
+}
+
+async fn serve(config: Config) -> Result<(), String> {
+    let server = Server::start(&config)
+        .await
+        .map_err(|error| format!("cannot start: {error}"))?;
+    // Installed before saying we are listening; until then a signal ends the process.
+    let (mut hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
+    let address = server.local_addr().map_err(|error| error.to_string())?;
+    eprintln!("listening on {address}");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = tokio::spawn(server.run_until(async {
+        let _ = stopped.await;
+    }));
+    loop {
+        tokio::select! {
+            () = hang_up.asked() => eprintln!("a change of the config needs a restart"),
+            () = end.asked() => break,
+        }
+    }
+    eprintln!("stopping");
+    let _ = stop.send(());
+    let finish = async {
+        let _ = server.await;
+    };
+    end.finish(finish, "cutting off requests that still run")
+        .await;
+    Ok(())
 }
 
 fn read(folder: &str, of: &str, text: Option<&str>) -> Result<(), String> {

@@ -1,0 +1,15 @@
+# Every setting. The values shown are the defaults, except where noted. `${NAME}` is replaced by an
+# environment variable and `${file:/path}` by a file's contents.
+server:
+  listen: 127.0.0.1:8030        # default 0.0.0.0:8030, which needs stationmaster
+storage:
+  path: ./target/storage        # default /var/lib/logbook
+limits:
+  age: 7d                       # how long lines are kept
+  tenant: 1GiB                  # the most of one tenant on disk; its oldest day goes first
+# Off unless set. Then only components send lines, and stationmaster's policies decide who reads them.
+# Without it, logbook listens on this machine only and lets everybody.
+# stationmaster:
+#   url: http://localhost:8060
+#   public_key: "3f9a..."       # 64 hexadecimal digits; stationmaster prints it when it starts
+#   max_age: 24h                # default no limit; refuse everyone if the permissions are older

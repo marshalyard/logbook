@@ -104,6 +104,11 @@ impl Store {
         self.0.damaged.load(Ordering::Relaxed)
     }
 
+    /// Who has lines, or had since the store was opened.
+    pub fn owners(&self) -> Vec<Owner> {
+        self.writers().keys().cloned().collect()
+    }
+
     /// Writes the lines, and returns how many there were that it did not have yet.
     pub async fn add(&self, of: &Owner, lines: Vec<(About, Line)>) -> io::Result<usize> {
         let mut writer = self.writer(of).lock_owned().await;

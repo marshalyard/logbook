@@ -1,0 +1,341 @@
+//! Lines that components send, read by those who may.
+
+use std::time::{Duration, SystemTime};
+
+use bytes::Bytes;
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full};
+use logbook::server::Server;
+use serde_json::{json, Value};
+use telegraph::client::{self, Http};
+use telegraph::identity::{Identity, SIGN_IN};
+use telegraph::log::{Level, Line, Shipper};
+use telegraph::testing::{signs, Stationmaster, TIMES};
+use tokio::sync::oneshot;
+
+const RESIZE: &str = "roundhouse:shop:function/resize";
+const SEND: &str = "roundhouse:shop:function/send";
+const DEV: &str = "stationmaster:shop:account/dev";
+const ROUNDHOUSE: &str = "stationmaster::component/roundhouse";
+
+struct Logbook {
+    url: String,
+    client: Http,
+    station: Option<Stationmaster>,
+    _dir: tempfile::TempDir,
+    _stop: oneshot::Sender<()>,
+}
+
+#[derive(Debug)]
+struct Answer {
+    status: u16,
+    left_out: bool,
+    lines: Vec<Value>,
+    text: String,
+}
+
+impl Answer {
+    fn texts(&self) -> Vec<&str> {
+        assert_eq!(self.status, 200, "{}", self.text);
+        self.lines
+            .iter()
+            .map(|line| line["text"].as_str().unwrap())
+            .collect()
+    }
+}
+
+impl Logbook {
+    /// One that asks a stationmaster, or with `asks` false, one that lets everybody.
+    async fn start(asks: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let mut yaml = format!(
+            "server: {{ listen: '127.0.0.1:0' }}\nstorage: {{ path: '{}' }}\n",
+            data.display()
+        );
+        let station = if asks {
+            let station = Stationmaster::new("logbook", &data, dir.path(), TIMES).await;
+            yaml.push_str(&format!(
+                "stationmaster: {{ url: 'http://{}', public_key: '{}' }}\n",
+                station.address,
+                station.identity.key.public()
+            ));
+            Some(station)
+        } else {
+            None
+        };
+        let config = logbook::config::load(&yaml, &|_| None).unwrap();
+        let server = Server::start(&config).await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let (stop, stopped) = oneshot::channel::<()>();
+        tokio::spawn(server.run_until(async {
+            let _ = stopped.await;
+        }));
+        Self {
+            url,
+            client: client::http(false).unwrap().0,
+            station,
+            _dir: dir,
+            _stop: stop,
+        }
+    }
+
+    fn station(&mut self) -> &mut Stationmaster {
+        self.station.as_mut().unwrap()
+    }
+
+    /// Lets `who` read the lines about `resources`.
+    async fn allow(&mut self, who: &str, resources: &[&str]) {
+        let policy = format!("{}-reads", who.replace(":account/", ":policy/"));
+        let content = json!({"policy": {"applies_to": "holders", "statements": [
+            {"effect": "allow", "actions": ["logbook:ReadLines"], "resources": resources}]}});
+        let station = self.station();
+        station.set(&policy, &serde_json::from_value(content).unwrap());
+        let mut entry = signs(&station.identity(who), &[]);
+        entry.holds = vec![policy.parse().unwrap()];
+        station.set(who, &entry);
+        station.settled().await;
+    }
+
+    /// A component that logbook knows, sending as telegraph does.
+    async fn component(&mut self, name: &str) -> Shipper {
+        let identity: Option<Identity> = match &mut self.station {
+            Some(station) => {
+                let identity = station.identity(name);
+                station.set(name, &signs(&identity, &[]));
+                station.settled().await;
+                Some(identity)
+            }
+            None => None,
+        };
+        let service = name.rsplit('/').next().unwrap();
+        Shipper::start(&self.url.parse().unwrap(), service, identity).unwrap()
+    }
+
+    async fn ask(&mut self, method: Method, path: &str, who: Option<&str>) -> Answer {
+        let mut request = Request::new(Full::new(Bytes::new()));
+        *request.method_mut() = method;
+        *request.uri_mut() = format!("{}{path}", self.url).parse().unwrap();
+        if let Some(who) = who {
+            let identity = self.station().identity(who);
+            let audience = "stationmaster::component/logbook".parse().unwrap();
+            let token = identity.token(&identity.name, &[&audience], SIGN_IN);
+            let token = token.parse().unwrap();
+            request.headers_mut().insert("marshalyard-token", token);
+        }
+        let response = self.client.request(request).await.unwrap();
+        let status = response.status().as_u16();
+        let left_out = response.headers().contains_key("logbook-left-out");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        let lines = text
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok());
+        Answer {
+            status,
+            left_out,
+            lines: lines.collect(),
+            text,
+        }
+    }
+
+    async fn get(&mut self, path: &str, who: &str) -> Answer {
+        self.ask(Method::GET, path, Some(who)).await
+    }
+}
+
+async fn send(shipper: &Shipper, lines: &[(&str, &str)]) {
+    for (about, text) in lines {
+        shipper.push(&Line::about(about), SystemTime::now(), text);
+    }
+    shipper.flush().await;
+}
+
+#[tokio::test]
+async fn what_a_component_sends_is_read_by_those_who_may() {
+    let mut logbook = Logbook::start(true).await;
+    logbook.allow(DEV, &[RESIZE]).await;
+    let roundhouse = logbook.component(ROUNDHOUSE).await;
+    let line = Line {
+        level: Some(Level::Error),
+        call: Some("9f2c"),
+        trace: Some("0af7651916cd43dd8448eb211c80319c"),
+        event: Some("A-1042"),
+        ..Line::about(RESIZE)
+    };
+    roundhouse.push(&line, SystemTime::now(), "stopped\u{1b}");
+    send(
+        &roundhouse,
+        &[
+            (SEND, "sent"),
+            ("roundhouse:shop2:function/resize", "theirs"),
+        ],
+    )
+    .await;
+
+    let answer = logbook.get("/v1/tenants/shop/lines", DEV).await;
+    assert_eq!(answer.texts(), ["stopped\u{1b}"]);
+    assert!(answer.left_out);
+    let line = &answer.lines[0];
+    assert_eq!(line["about"], RESIZE);
+    assert_eq!(line["level"], "error");
+    assert_eq!(line["call"], "9f2c");
+    assert_eq!(line["trace"], "0af7651916cd43dd8448eb211c80319c");
+    assert_eq!(line["event"], "A-1042");
+    assert_eq!(line["from"], "roundhouse");
+    let time = line["time"].as_str().unwrap();
+    assert!(time.len() == 24 && time.ends_with('Z'), "{time}");
+    let about = logbook.get("/v1/tenants/shop/lines/about", DEV).await;
+    assert_eq!(about.lines.len(), 1, "{}", about.text);
+    assert_eq!(about.lines[0]["about"], RESIZE);
+    assert!(about.left_out);
+}
+
+#[tokio::test]
+async fn strangers_and_other_tenants_learn_nothing() {
+    let mut logbook = Logbook::start(true).await;
+    let other = "stationmaster:billing:account/dev";
+    logbook
+        .allow(other, &["roundhouse:billing:function/*"])
+        .await;
+    let roundhouse = logbook.component(ROUNDHOUSE).await;
+    send(&roundhouse, &[(RESIZE, "ours")]).await;
+    for path in [
+        "/v1/tenants/shop/lines",
+        "/v1/tenants/shop/lines/about",
+        "/v1/lines",
+    ] {
+        assert_eq!(
+            logbook.ask(Method::GET, path, None).await.status,
+            401,
+            "{path}"
+        );
+        let answer = logbook.get(path, other).await;
+        assert_eq!(answer.status, 200, "{path}");
+        assert!(answer.lines.is_empty(), "{}", answer.text);
+    }
+    // Nobody can write without being known.
+    let stranger = Shipper::start(&logbook.url.parse().unwrap(), "roundhouse", None).unwrap();
+    send(&stranger, &[(RESIZE, "forged")]).await;
+    assert_eq!(stranger.counts(), (0, 1));
+}
+
+#[tokio::test]
+async fn a_component_writes_only_about_its_own_things() {
+    let mut logbook = Logbook::start(true).await;
+    let operator = "stationmaster::account/operator";
+    logbook
+        .allow(operator, &["stationmaster::component/*"])
+        .await;
+    logbook.allow(DEV, &["*:shop:*"]).await;
+    let roundhouse = logbook.component(ROUNDHOUSE).await;
+    let pointsman = logbook
+        .component("stationmaster::component/pointsman")
+        .await;
+    send(
+        &roundhouse,
+        &[
+            (ROUNDHOUSE, "connected"),
+            (RESIZE, "a function"),
+            ("pointsman:shop:events", "forged"),
+            ("stationmaster::component/pointsman", "forged"),
+            ("roundhouse:shop:destination/x", "forged"),
+            ("no name", "forged"),
+        ],
+    )
+    .await;
+    send(
+        &pointsman,
+        &[("pointsman:shop:events", "gave up"), (RESIZE, "forged")],
+    )
+    .await;
+
+    let answer = logbook.get("/v1/tenants/shop/lines", DEV).await;
+    let mut texts = answer.texts();
+    texts.sort_unstable();
+    assert_eq!(texts, ["a function", "gave up"]);
+    assert_eq!(
+        logbook.get("/v1/lines", operator).await.texts(),
+        ["connected"]
+    );
+    // What is refused does not stop the rest of a request.
+    assert_eq!(roundhouse.counts(), (6, 0));
+    let metrics = logbook.ask(Method::GET, "/metrics", None).await.text;
+    assert!(
+        metrics.contains("logbook_lines_total{result=\"not_allowed\"} 5"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("logbook_lines_total{result=\"accepted\"} 3"),
+        "{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn a_query_says_which_lines() {
+    let mut logbook = Logbook::start(false).await;
+    let roundhouse = logbook.component(ROUNDHOUSE).await;
+    let long_ago = SystemTime::now() - Duration::from_secs(2 * 3600);
+    roundhouse.push(&Line::about(RESIZE), long_ago, "long ago");
+    let error = Line {
+        level: Some(Level::Error),
+        call: Some("a01b"),
+        ..Line::about(SEND)
+    };
+    roundhouse.push(&Line::about(RESIZE), SystemTime::now(), "one timeout");
+    roundhouse.push(&error, SystemTime::now(), "two & three");
+    // A clock that is far ahead is not believed.
+    let ahead = SystemTime::now() + Duration::from_secs(3600);
+    roundhouse.push(&Line::about(RESIZE), ahead, "from the future");
+    roundhouse.flush().await;
+
+    let all = ["one timeout", "two & three", "from the future"];
+    for (query, expected) in [
+        ("", &all[..]),
+        ("?since=3h", &["long ago", all[0], all[1], all[2]][..]),
+        ("?since=2000-01-01T00:00:00Z&limit=1", &all[2..]),
+        ("?until=1h&since=3h", &["long ago"][..]),
+        ("?about=function/resize", &[all[0], all[2]][..]),
+        ("?about=function/se*", &all[1..2]),
+        ("?about=roundhouse:shop:function/send", &all[1..2]),
+        ("?text=%26%20three", &all[1..2]),
+        ("?level=error", &all[1..2]),
+        ("?call=a01b", &all[1..2]),
+        ("?about=function/none", &[][..]),
+    ] {
+        let path = format!("/v1/tenants/shop/lines{query}");
+        let answer = logbook.ask(Method::GET, &path, None).await;
+        assert_eq!(answer.texts(), expected, "{query}");
+    }
+    for query in [
+        "?since=yesterday",
+        "?limit=1001",
+        "?limit=x",
+        "?level=loud",
+        "?colour=red",
+    ] {
+        let path = format!("/v1/tenants/shop/lines{query}");
+        let answer = logbook.ask(Method::GET, &path, None).await;
+        assert_eq!(answer.status, 400, "{query}");
+    }
+    let status = |path: &'static str, method: Method| (method, path);
+    for (method, path) in [
+        status("/v1/tenants/Shop/lines", Method::GET),
+        status("/v1/tenants/shop/nothing", Method::GET),
+        status("/v1/tenants/shop/lines", Method::DELETE),
+        status("/v1/logs", Method::GET),
+    ] {
+        let got = logbook.ask(method, path, None).await.status;
+        assert!(got == 404 || got == 405, "{path}: {got}");
+    }
+    assert_eq!(logbook.ask(Method::GET, "/readyz", None).await.status, 200);
+}
+
+#[test]
+fn others_cannot_reach_it_without_stationmaster() {
+    let refused = logbook::config::load("{}", &|_| None)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("stationmaster"), "{refused}");
+    assert!(logbook::config::load("server: { listen: '127.0.0.1:8030' }", &|_| None).is_ok());
+}

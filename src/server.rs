@@ -1,0 +1,368 @@
+//! The HTTP API.
+
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use http::header::{ALLOW, CONTENT_TYPE};
+use http::{HeaderValue, Method, Request, StatusCode};
+use hyper::body::Incoming;
+use serde_json::{json, Map, Value};
+use telegraph::access::Ask;
+use telegraph::connection::Times;
+use telegraph::guard::Guard;
+use telegraph::identity::{take, Name};
+use telegraph::metrics::Text;
+use telegraph::server::{answer, operate, read, serve, with, Reply};
+use tokio::net::TcpListener;
+
+use crate::config::Config;
+use crate::intake;
+use crate::query::{now, shown, Asked};
+use crate::store::{About, Line, Owner, Store, Time};
+
+const MAX_CONNECTIONS: usize = 128;
+/// The most of one request that sends lines.
+const MAX_LINES: usize = 8 << 20;
+const WITHIN: Duration = Duration::from_secs(30);
+/// How often the disk is asked to keep what was written.
+const SYNC_EVERY: Duration = Duration::from_secs(1);
+/// How often what is over is sealed, and what is too old removed.
+const TIDY_EVERY: Duration = Duration::from_secs(60);
+const READ: &str = "logbook:ReadLines";
+
+pub struct Server {
+    listener: TcpListener,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    store: Store,
+    /// Without one, everybody may do everything, and only this machine can ask.
+    guard: Option<Guard>,
+    age: Duration,
+    size: u64,
+    accepted: AtomicU64,
+    not_allowed: AtomicU64,
+    invalid: AtomicU64,
+    queries: AtomicU64,
+}
+
+impl Server {
+    /// Opens the store, connects to stationmaster if there is one, and listens.
+    pub async fn start(config: &Config) -> io::Result<Self> {
+        let dir = config.storage.clone();
+        let store = tokio::task::spawn_blocking(move || Store::open(&dir))
+            .await
+            .map_err(io::Error::other)??;
+        let guard = match &config.stationmaster {
+            Some(settings) => {
+                let opened = Guard::open("logbook", settings, &config.storage, Times::default());
+                let (guard, follow) = opened.await?;
+                tokio::spawn(follow);
+                let me = guard.identity();
+                eprintln!("{} has the public key {}", me.name, me.key.public());
+                Some(guard)
+            }
+            None => {
+                eprintln!(
+                    "warning: without stationmaster everyone on this machine may use logbook"
+                );
+                None
+            }
+        };
+        let listener = TcpListener::bind(config.listen).await?;
+        Ok(Self {
+            listener,
+            shared: Arc::new(Shared {
+                store,
+                guard,
+                age: config.age,
+                size: config.size,
+                accepted: AtomicU64::new(0),
+                not_allowed: AtomicU64::new(0),
+                invalid: AtomicU64::new(0),
+                queries: AtomicU64::new(0),
+            }),
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    pub async fn run_until(self, stop: impl Future<Output = ()>) {
+        let shared = self.shared;
+        let upkeep = tokio::spawn(upkeep(shared.clone()));
+        let handled = shared.clone();
+        serve(self.listener, MAX_CONNECTIONS, stop, move |request| {
+            let shared = handled.clone();
+            async move { shared.respond(request).await }
+        })
+        .await;
+        upkeep.abort();
+        if let Err(problem) = shared.store.sync().await {
+            eprintln!("warning: cannot keep the last lines: {problem}");
+        }
+    }
+}
+
+async fn upkeep(shared: Arc<Shared>) {
+    let mut sync = tokio::time::interval(SYNC_EVERY);
+    let mut tidy = tokio::time::interval(TIDY_EVERY);
+    let store = &shared.store;
+    loop {
+        tokio::select! {
+            _ = sync.tick() => {
+                if let Err(problem) = store.sync().await {
+                    eprintln!("warning: cannot keep lines: {problem}");
+                }
+            }
+            _ = tidy.tick() => {
+                for owner in store.owners() {
+                    let done = async {
+                        store.seal(&owner, now()).await?;
+                        store.expire(&owner, now(), shared.age, shared.size).await
+                    };
+                    if let Err(problem) = done.await {
+                        eprintln!("warning: cannot tidy the lines: {problem}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Shared {
+    async fn respond(&self, mut request: Request<Incoming>) -> Reply {
+        if let Some(answer) = operate(&request, || Ok(()), || self.metrics()) {
+            return answer;
+        }
+        let path = request.uri().path().to_string();
+        if path == "/v1/logs" {
+            return match *request.method() {
+                Method::POST => self.take_in(request).await,
+                _ => allowed_only("POST"),
+            };
+        }
+        let (owner, rest) = match path.strip_prefix("/v1/tenants/") {
+            Some(rest) => {
+                let Some((tenant, rest)) = rest.split_once('/') else {
+                    return nothing();
+                };
+                match Owner::tenant(tenant) {
+                    Some(owner) => (owner, rest),
+                    None => return nothing(),
+                }
+            }
+            None => (Owner::Installation, path.strip_prefix("/v1/").unwrap_or("")),
+        };
+        if !matches!(rest, "lines" | "lines/about") {
+            return nothing();
+        }
+        if request.method() != Method::GET {
+            return allowed_only("GET");
+        }
+        // Who asks, before anything is said.
+        let caller = match &self.guard {
+            Some(guard) => {
+                let token = take(request.headers_mut(), true);
+                match guard.signed_in(token.as_deref()) {
+                    Ok(caller) => Some(caller),
+                    Err(refusal) => return refusal,
+                }
+            }
+            None => None,
+        };
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        let parameters = request.uri().query().unwrap_or("");
+        let found = match rest {
+            "lines" => self.lines(&owner, caller.as_ref(), parameters).await,
+            _ => self.about(&owner, caller.as_ref()).await,
+        };
+        found.unwrap_or_else(|problem| {
+            eprintln!("warning: cannot read lines: {problem}");
+            answer(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the lines cannot be read",
+            )
+        })
+    }
+
+    async fn take_in(&self, mut request: Request<Incoming>) -> Reply {
+        let sender = match &self.guard {
+            Some(guard) => match guard.caller(request.headers_mut(), false) {
+                Ok(sender) => Some(sender),
+                Err(refusal) => return refusal,
+            },
+            None => None,
+        };
+        let body = match read(request.into_body(), MAX_LINES, WITHIN).await {
+            Ok(body) => body,
+            Err(refusal) => return refusal,
+        };
+        let Some(batch) = intake::read(&body, sender.as_ref(), now(), self.age) else {
+            return answer(
+                StatusCode::BAD_REQUEST,
+                "these are not OpenTelemetry's logs",
+            );
+        };
+        self.not_allowed
+            .fetch_add(batch.not_allowed, Ordering::Relaxed);
+        self.invalid.fetch_add(batch.invalid, Ordering::Relaxed);
+        for (owner, lines) in batch.lines {
+            match self.store.add(&owner, lines).await {
+                Ok(added) => {
+                    self.accepted.fetch_add(added as u64, Ordering::Relaxed);
+                }
+                // The sender tries again, and what was stored is not taken twice.
+                Err(problem) => {
+                    eprintln!("warning: cannot store lines: {problem}");
+                    let text = "the lines cannot be stored now";
+                    return answer(StatusCode::SERVICE_UNAVAILABLE, text);
+                }
+            }
+        }
+        answer(StatusCode::OK, "{}")
+    }
+
+    /// Whether the caller may read about `name`.
+    fn may_read(&self, caller: Option<&Name>, name: &str) -> bool {
+        let (Some(guard), Some(caller)) = (&self.guard, caller) else {
+            return true;
+        };
+        let Ok(resource) = name.parse() else {
+            return false;
+        };
+        let ask = Ask {
+            caller,
+            action: READ,
+            resource: &resource,
+            facts: &[],
+        };
+        guard.allow(&ask, None).is_ok()
+    }
+
+    /// What has lines, is asked for and may be read; since when; and whether some may not.
+    async fn permitted(
+        &self,
+        owner: &Owner,
+        caller: Option<&Name>,
+        wanted: impl Fn(&str) -> bool,
+    ) -> io::Result<(Vec<(About, Time)>, bool)> {
+        let mut about = self.store.about(owner).await?;
+        about.retain(|(name, _)| wanted(name));
+        let all = about.len();
+        about.retain(|(name, _)| self.may_read(caller, name));
+        let left_out = about.len() < all;
+        Ok((about, left_out))
+    }
+
+    async fn lines(
+        &self,
+        owner: &Owner,
+        caller: Option<&Name>,
+        parameters: &str,
+    ) -> io::Result<Reply> {
+        let mut asked = match Asked::read(parameters, now()) {
+            Ok(asked) => asked,
+            Err(problem) => return Ok(answer(StatusCode::BAD_REQUEST, &problem)),
+        };
+        let (about, left_out) = self
+            .permitted(owner, caller, |name| asked.takes(name))
+            .await?;
+        asked.query.about = about.into_iter().map(|(name, _)| name).collect();
+        let found = self.store.search(owner, &asked.query).await?;
+        let lines = found.lines.iter().map(|(about, line)| shape(about, line));
+        Ok(listed(lines, left_out, found.incomplete))
+    }
+
+    async fn about(&self, owner: &Owner, caller: Option<&Name>) -> io::Result<Reply> {
+        let (about, left_out) = self.permitted(owner, caller, |_| true).await?;
+        let lines = about
+            .iter()
+            .map(|(name, since)| json!({"about": name, "since": shown(*since)}));
+        Ok(listed(lines, left_out, false))
+    }
+
+    fn metrics(&self) -> String {
+        let mut text = Text::default();
+        let name = "logbook_lines_total";
+        text.head(name, "counter", "Lines that were sent, by result.");
+        for (result, count) in [
+            ("accepted", &self.accepted),
+            ("not_allowed", &self.not_allowed),
+            ("invalid", &self.invalid),
+        ] {
+            let count = count.load(Ordering::Relaxed);
+            text.sample(name, &format!("result=\"{result}\""), count);
+        }
+        let name = "logbook_queries_total";
+        text.head(name, "counter", "Requests to read lines.");
+        text.sample(name, "", self.queries.load(Ordering::Relaxed));
+        let name = "logbook_damaged_files_total";
+        text.head(name, "counter", "Files that were damaged and set aside.");
+        text.sample(name, "", self.store.damaged());
+        if let Some(guard) = &self.guard {
+            guard.metrics("logbook", &mut text);
+        }
+        text.finish()
+    }
+}
+
+/// A line as the API gives it.
+fn shape(about: &str, line: &Line) -> Value {
+    let mut shown_line = Map::new();
+    let mut put = |key: &str, value: Value| shown_line.insert(key.into(), value);
+    put("time", shown(line.time).into());
+    put("about", about.into());
+    put("text", line.text.as_str().into());
+    if let Some(level) = line.level {
+        put("level", format!("{level:?}").to_lowercase().into());
+    }
+    for (key, value) in [
+        ("call", &line.call),
+        ("trace", &line.trace),
+        ("event", &line.event),
+    ] {
+        if let Some(value) = value {
+            put(key, value.as_str().into());
+        }
+    }
+    if line.cut {
+        put("cut", true.into());
+    }
+    put("from", line.from.as_str().into());
+    Value::Object(shown_line)
+}
+
+/// One JSON object on each line of text.
+fn listed(lines: impl Iterator<Item = Value>, left_out: bool, incomplete: bool) -> Reply {
+    let body: String = lines.map(|line| format!("{line}\n")).collect();
+    let mut reply = answer(StatusCode::OK, "");
+    *reply.body_mut() = http_body_util::Full::new(body.into());
+    let ndjson = HeaderValue::from_static("application/x-ndjson");
+    reply.headers_mut().insert(CONTENT_TYPE, ndjson);
+    for (header, there) in [
+        ("logbook-left-out", left_out),
+        ("logbook-incomplete", incomplete),
+    ] {
+        if there {
+            let yes = HeaderValue::from_static("true");
+            reply.headers_mut().insert(header, yes);
+        }
+    }
+    reply
+}
+
+fn nothing() -> Reply {
+    answer(StatusCode::NOT_FOUND, "there is nothing here")
+}
+
+fn allowed_only(method: &'static str) -> Reply {
+    let answer = answer(StatusCode::METHOD_NOT_ALLOWED, "not this method");
+    with(answer, ALLOW, method)
+}
