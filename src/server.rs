@@ -18,7 +18,7 @@ use telegraph::connection::Times;
 use telegraph::guard::Guard;
 use telegraph::identity::{take, Name};
 use telegraph::metrics::Text;
-use telegraph::server::{answer, operate, read, serve, with, Reply};
+use telegraph::server::{answer, json as json_answer, operate, read, serve, with, Reply};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
@@ -26,7 +26,7 @@ use crate::config::Config;
 use crate::follow::{self, Followers, Stream};
 use crate::intake;
 use crate::query::{now, shown, Asked};
-use crate::store::{About, Found, Line, Owner, Store, Time};
+use crate::store::{About, Allowance, Found, Line, Owner, Store, Time};
 
 const MAX_CONNECTIONS: usize = 128;
 /// The most of one request that sends lines.
@@ -47,8 +47,9 @@ struct Shared {
     store: Store,
     /// Without one, everybody may do everything, and only this machine can ask.
     guard: Option<Guard>,
-    age: Duration,
-    size: u64,
+    config: Config,
+    over_allowance: AtomicU64,
+    over_things: AtomicU64,
     accepted: AtomicU64,
     not_allowed: AtomicU64,
     invalid: AtomicU64,
@@ -84,14 +85,24 @@ impl Server {
                 None
             }
         };
+        let owners = store.owners();
+        let most = |owner| config.limits(owner).size;
+        let together = owners.iter().map(most).fold(0, u64::saturating_add);
+        if together > config.total {
+            eprintln!(
+                "warning: the sizes of all tenants add up to more than limits.total; the oldest \
+                 day of all goes first"
+            );
+        }
         let listener = TcpListener::bind(config.listen).await?;
         Ok(Self {
             listener,
             shared: Arc::new(Shared {
                 store,
                 guard,
-                age: config.age,
-                size: config.size,
+                config: config.clone(),
+                over_allowance: AtomicU64::new(0),
+                over_things: AtomicU64::new(0),
                 accepted: AtomicU64::new(0),
                 not_allowed: AtomicU64::new(0),
                 invalid: AtomicU64::new(0),
@@ -142,11 +153,17 @@ async fn upkeep(shared: Arc<Shared>) {
                 for owner in store.owners() {
                     let done = async {
                         store.seal(&owner, now()).await?;
-                        store.expire(&owner, now(), shared.age, shared.size).await
+                        let limits = shared.config.limits(&owner);
+                        store
+                            .expire(&owner, now(), limits.age, limits.size)
+                            .await
                     };
                     if let Err(problem) = done.await {
                         eprintln!("warning: cannot tidy the lines: {problem}");
                     }
+                }
+                if let Err(problem) = store.keep_within(shared.config.total).await {
+                    eprintln!("warning: cannot keep the lines within their size: {problem}");
                 }
             }
         }
@@ -243,7 +260,7 @@ impl Shared {
             }
             None => (Owner::Installation, path.strip_prefix("/v1/").unwrap_or("")),
         };
-        if !matches!(rest, "lines" | "lines/about") {
+        if !matches!(rest, "lines" | "lines/about" | "lines/usage") {
             return nothing();
         }
         if request.method() != Method::GET {
@@ -258,6 +275,7 @@ impl Shared {
         let parameters = request.uri().query().unwrap_or("");
         let found = match rest {
             "lines" => self.lines(&owner, caller.as_ref(), parameters).await,
+            "lines/usage" => self.usage(&owner, caller.as_ref()).await,
             _ => self.about(&owner, caller.as_ref()).await,
         };
         found.unwrap_or_else(|problem| unreadable(&problem))
@@ -275,7 +293,7 @@ impl Shared {
             Ok(body) => body,
             Err(refusal) => return refusal,
         };
-        let Some(batch) = intake::read(&body, sender.as_ref(), now(), self.age) else {
+        let Some(batch) = intake::read(&body, sender.as_ref(), now(), self.config.age) else {
             return answer(
                 StatusCode::BAD_REQUEST,
                 "these are not OpenTelemetry's logs",
@@ -285,11 +303,24 @@ impl Shared {
             .fetch_add(batch.not_allowed, Ordering::Relaxed);
         self.invalid.fetch_add(batch.invalid, Ordering::Relaxed);
         for (owner, lines) in batch.lines {
-            match self.store.add_new(&owner, lines).await {
+            let room = Allowance {
+                day: self.config.limits(&owner).allowance,
+                things: self.config.things,
+            };
+            match self.store.add_within(&owner, lines, room).await {
                 Ok(added) => {
-                    let count = added.len() as u64;
-                    self.accepted.fetch_add(count, Ordering::Relaxed);
-                    self.followers.hand_on(&owner, added);
+                    // Without the lines that only say that some were dropped.
+                    let said = added
+                        .lines
+                        .iter()
+                        .filter(|(_, line)| line.from == "logbook");
+                    let accepted = added.lines.len() - said.count();
+                    self.accepted.fetch_add(accepted as u64, Ordering::Relaxed);
+                    self.over_allowance
+                        .fetch_add(added.over_allowance, Ordering::Relaxed);
+                    self.over_things
+                        .fetch_add(added.over_things, Ordering::Relaxed);
+                    self.followers.hand_on(&owner, added.lines);
                 }
                 // The sender tries again, and what was stored is not taken twice.
                 Err(problem) => {
@@ -373,6 +404,28 @@ impl Shared {
         Ok(listed(lines, left_out, false))
     }
 
+    /// What the owner used today, of what it may.
+    async fn usage(&self, owner: &Owner, caller: Option<&Name>) -> io::Result<Reply> {
+        let tenant = match owner {
+            Owner::Tenant(name) => name.as_str(),
+            Owner::Installation => "",
+        };
+        if !self.may_read(caller, &format!("logbook:{tenant}:usage")) {
+            let text = "you may not see what was used";
+            return Ok(answer(StatusCode::FORBIDDEN, text));
+        }
+        let limits = self.config.limits(owner);
+        let usage = self.store.usage(owner, now()).await?;
+        let told = json!({
+            "used": usage.used,
+            "allowance": limits.allowance,
+            "disk": usage.disk,
+            "size": limits.size,
+            "dropped": {"allowance": usage.over_allowance, "things": usage.over_things},
+        });
+        Ok(json_answer(StatusCode::OK, &told))
+    }
+
     fn metrics(&self) -> String {
         let mut text = Text::default();
         let name = "logbook_lines_total";
@@ -381,6 +434,8 @@ impl Shared {
             ("accepted", &self.accepted),
             ("not_allowed", &self.not_allowed),
             ("invalid", &self.invalid),
+            ("over_allowance", &self.over_allowance),
+            ("over_things", &self.over_things),
         ] {
             let count = count.load(Ordering::Relaxed);
             text.sample(name, &format!("result=\"{result}\""), count);

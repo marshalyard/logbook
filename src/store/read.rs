@@ -193,13 +193,17 @@ impl DayFiles {
 
 /// The things that have lines, and since when.
 pub fn about(store: &Path, of: &Owner) -> io::Result<Vec<(About, Time)>> {
-    let folder = of.folder(store);
+    things(&of.folder(store))
+}
+
+/// Like [`about`], for an owner's folder.
+pub(super) fn things(folder: &Path) -> io::Result<Vec<(About, Time)>> {
     let mut since = BTreeMap::new();
     let mut note = |about: &About, time: Time| {
         let first = since.entry(about.clone()).or_insert(time);
         *first = time.min(*first);
     };
-    for day in folders(&folder)? {
+    for day in folders(folder)? {
         let files = DayFiles::open(&folder.join(day))?;
         for block in files.parts.iter().flat_map(|part| &part.blocks) {
             note(&block.about, block.first);

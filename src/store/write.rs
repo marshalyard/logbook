@@ -1,6 +1,6 @@
 //! What writes in one owner's folder, and nothing else does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use telegraph::records::{self, sync_dir};
 
+use super::limits::{Allowance, Room, Used};
 use super::line::{self, Line};
 use super::part::{self, Part, Problem};
 use super::read::{self, day_files, day_name, files, folders, DAY};
-use super::{About, Time, MAGIC};
+use super::{About, Added, Time, MAGIC};
 
 /// An open file of this size is sealed.
 const SEAL_AT: u64 = 8 << 20;
@@ -22,6 +23,10 @@ pub(super) struct Writer {
     seen: HashMap<[u8; 16], u64>,
     /// The file that is written in each day.
     open: HashMap<String, Open>,
+    /// What was written of each day that lines came for.
+    used: HashMap<String, Used>,
+    /// The things that have lines. Read when first needed, and again after days are removed.
+    things: Option<HashSet<About>>,
 }
 
 struct Open {
@@ -39,6 +44,8 @@ impl Writer {
             folder,
             seen: HashMap::new(),
             open: HashMap::new(),
+            used: HashMap::new(),
+            things: None,
         }
     }
 
@@ -159,19 +166,56 @@ impl Writer {
         *highest = number.max(*highest);
     }
 
-    pub(super) fn add(&mut self, lines: Vec<(About, Line)>) -> io::Result<Vec<(About, Line)>> {
+    pub(super) fn add(&mut self, lines: Vec<(About, Line)>, room: Allowance) -> io::Result<Added> {
+        let added = self.add_counted(lines, room);
+        if added.is_err() {
+            // What was counted was not all written.
+            self.used.clear();
+            self.things = None;
+        }
+        added
+    }
+
+    fn add_counted(&mut self, lines: Vec<(About, Line)>, room: Allowance) -> io::Result<Added> {
         let mut seen = HashMap::new();
         let mut days: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
-        let mut added = Vec::new();
+        let mut added = Added::default();
         for (about, line) in lines {
             let highest = seen.get(&line.run).or_else(|| self.seen.get(&line.run));
             if highest.is_some_and(|&highest| line.number <= highest) {
                 continue;
             }
             seen.insert(line.run, line.number);
-            let encoded = line::encode(&about, &line);
-            days.entry(line.time / DAY).or_default().push(encoded);
-            added.push((about, line));
+            let day = line.time / DAY;
+            let new_thing = room.things < usize::MAX && !self.things()?.contains(&about);
+            let is_one_too_many = new_thing && self.things()?.len() >= room.things;
+            let used = self.used(day_name(day))?;
+            let line = if is_one_too_many {
+                used.over_things += 1;
+                added.over_things += 1;
+                continue;
+            } else if room.day == u64::MAX {
+                line
+            } else {
+                match used.take(&about, &line, room.day) {
+                    Room::Taken => line,
+                    Room::None => {
+                        added.over_allowance += 1;
+                        continue;
+                    }
+                    Room::Said(said) => {
+                        added.over_allowance += 1;
+                        *said
+                    }
+                }
+            };
+            if let Some(things) = &mut self.things {
+                things.insert(about.clone());
+            }
+            days.entry(day)
+                .or_default()
+                .push(line::encode(&about, &line));
+            added.lines.push((about, line));
         }
         for (day, payloads) in days {
             self.append(day_name(day), &payloads)?;
@@ -179,6 +223,39 @@ impl Writer {
         // Only now, so that lines that could not be written are taken when they come again.
         self.seen.extend(seen);
         Ok(added)
+    }
+
+    fn things(&mut self) -> io::Result<&HashSet<About>> {
+        if self.things.is_none() {
+            let things = read::things(&self.folder)?;
+            self.things = Some(things.into_iter().map(|(about, _)| about).collect());
+        }
+        Ok(self.things.as_ref().expect("read above"))
+    }
+
+    pub(super) fn used(&mut self, day: String) -> io::Result<&mut Used> {
+        if !self.used.contains_key(&day) {
+            let used = Used::read(&self.folder.join(&day))?;
+            self.used.insert(day.clone(), used);
+        }
+        Ok(self.used.get_mut(&day).expect("read above"))
+    }
+
+    /// The days that there are, oldest first, with the bytes of each.
+    pub(super) fn days(&self) -> io::Result<Vec<(String, u64)>> {
+        let mut days = Vec::new();
+        for day in folders(&self.folder)? {
+            let bytes = size(&self.folder.join(&day))?;
+            days.push((day, bytes));
+        }
+        Ok(days)
+    }
+
+    pub(super) fn remove_day(&mut self, day: &str) -> io::Result<()> {
+        self.open.remove(day);
+        self.used.remove(day);
+        self.things = None;
+        remove(&self.folder.join(day))
     }
 
     fn append(&mut self, day: String, payloads: &[Vec<u8>]) -> io::Result<()> {
@@ -222,6 +299,8 @@ impl Writer {
     pub(super) fn remove_all(&mut self) -> io::Result<()> {
         self.open.clear();
         self.seen.clear();
+        self.used.clear();
+        self.things = None;
         remove(&self.folder)
     }
 
@@ -229,18 +308,13 @@ impl Writer {
         let age = Time::try_from(age.as_nanos()).unwrap_or(Time::MAX);
         // A day goes when all of it is older than the age.
         let first_kept = day_name(now.saturating_sub(age) / DAY);
-        let mut days = Vec::new();
-        for day in folders(&self.folder)? {
-            let bytes = size(&self.folder.join(&day))?;
-            days.push((day, bytes));
-        }
+        let days = self.days()?;
         let mut total: u64 = days.iter().map(|(_, bytes)| bytes).sum();
         for (day, bytes) in days {
             if day >= first_kept && total <= most {
                 break;
             }
-            self.open.remove(&day);
-            remove(&self.folder.join(day))?;
+            self.remove_day(&day)?;
             total -= bytes;
         }
         Ok(())

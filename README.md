@@ -22,6 +22,7 @@ things that it owns.
 | `GET /v1/tenants/{tenant}/lines` | the newest lines of the tenant that match, oldest of them first |
 | `GET /v1/lines` | lines about the installation |
 | `GET /v1/tenants/{tenant}/lines/about` | what has lines, and since when |
+| `GET /v1/tenants/{tenant}/lines/usage` | used today, the allowance, the disk used, and lines dropped |
 
 | Parameter | Example | |
 |---|---|---|
@@ -31,6 +32,15 @@ things that it owns.
 | `level`, `call`, `trace`, `event` | | exactly this |
 | `limit` | `200` | at most 1,000 |
 | `follow` | | go on with the lines that come; not with `until` |
+
+Seeing what was used needs `logbook:SearchLines` on `logbook:<tenant>:usage`, which `admin` and `developer` cover.
+
+### Limits
+
+Each tenant has 100 MiB of text a day, of which one function may use half and a tenth is kept for errors. Above that,
+lines are dropped until midnight UTC, and one line says so. A tenant can have lines of 1,000 things, 1 GiB on disk and
+7 days; everything together 5 GiB. [logbook.example.yaml](logbook.example.yaml) says how to change these. The counts of
+dropped lines start again with logbook.
 
 With `follow`, the answer goes on with each line as it is stored, and an empty line every 15 s shows that the
 connection lives. It ends if the permission to read is taken away. A follower that reads too slowly gets a line that says

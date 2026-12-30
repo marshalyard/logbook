@@ -11,6 +11,7 @@
 //! its day is over, it is sealed into the part with the same number.
 
 mod filter;
+mod limits;
 mod line;
 mod part;
 mod read;
@@ -23,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+pub use limits::Allowance;
 pub use line::{Line, MOST_TEXT};
 pub use read::{about, search, Found, Query};
 pub use telegraph::log::Level;
@@ -50,6 +52,12 @@ pub enum Owner {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TenantName(String);
 
+impl TenantName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl Owner {
     /// `None` unless `name` can be a tenant's.
     pub fn tenant(name: &str) -> Option<Self> {
@@ -63,6 +71,26 @@ impl Owner {
             Self::Installation => store.join(INSTALLATION),
         }
     }
+}
+
+/// What became of lines that were to be stored.
+#[derive(Debug, Default)]
+pub struct Added {
+    /// Those that were stored, with those that say that some were not.
+    pub lines: Vec<(About, Line)>,
+    /// Lines that the day's allowance had no room for.
+    pub over_allowance: u64,
+    /// Lines about one thing too many.
+    pub over_things: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Usage {
+    /// The bytes of text of the day.
+    pub used: u64,
+    pub over_allowance: u64,
+    pub over_things: u64,
+    pub disk: u64,
 }
 
 /// The store, for the one process that writes it. Cheap to clone.
@@ -111,17 +139,60 @@ impl Store {
 
     /// Writes the lines, and returns how many there were that it did not have yet.
     pub async fn add(&self, of: &Owner, lines: Vec<(About, Line)>) -> io::Result<usize> {
-        Ok(self.add_new(of, lines).await?.len())
+        Ok(self
+            .add_within(of, lines, Allowance::NONE)
+            .await?
+            .lines
+            .len())
     }
 
-    /// Like [`add`](Self::add), and gives the lines that it did not have.
-    pub async fn add_new(
+    /// Like [`add`](Self::add), as far as there is room, and says what was stored and what not.
+    pub async fn add_within(
         &self,
         of: &Owner,
         lines: Vec<(About, Line)>,
-    ) -> io::Result<Vec<(About, Line)>> {
+        room: Allowance,
+    ) -> io::Result<Added> {
         let mut writer = self.writer(of).lock_owned().await;
-        blocking(move || writer.add(lines)).await
+        blocking(move || writer.add(lines, room)).await
+    }
+
+    /// What the owner used on the day of `now`, and takes on disk.
+    pub async fn usage(&self, of: &Owner, now: Time) -> io::Result<Usage> {
+        let mut writer = self.writer(of).lock_owned().await;
+        let folder = of.folder(&self.0.dir);
+        blocking(move || {
+            let used = writer.used(read::day_name(now / read::DAY))?;
+            Ok(Usage {
+                used: used.total,
+                over_allowance: used.over_allowance,
+                over_things: used.over_things,
+                disk: write::size(&folder)?,
+            })
+        })
+        .await
+    }
+
+    /// Removes the oldest day of all, until everything together takes no more than `size` bytes.
+    pub async fn keep_within(&self, size: u64) -> io::Result<()> {
+        let mut days = Vec::new();
+        for owner in self.owners() {
+            let writer = self.writer(&owner).lock_owned().await;
+            for (day, bytes) in blocking(move || writer.days()).await? {
+                days.push((day, owner.clone(), bytes));
+            }
+        }
+        days.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut total: u64 = days.iter().map(|(_, _, bytes)| bytes).sum();
+        for (day, owner, bytes) in days {
+            if total <= size {
+                break;
+            }
+            let mut writer = self.writer(&owner).lock_owned().await;
+            blocking(move || writer.remove_day(&day)).await?;
+            total -= bytes;
+        }
+        Ok(())
     }
 
     /// Asks the disk to keep what was written. To be called every second.

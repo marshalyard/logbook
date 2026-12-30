@@ -7,6 +7,12 @@ storage:
 limits:
   age: 7d                       # how long lines are kept
   tenant: 1GiB                  # the most of one tenant on disk; its oldest day goes first
+  allowance: 100MiB             # the most text of one tenant in a day; a tenth is kept for errors
+  total: 5GiB                   # the most of everything on disk; the oldest day of all goes first
+  things: 1000                  # the most functions and such with lines, of one tenant
+# A tenant can have its own age, size on disk and allowance.
+# tenants:
+#   shop: { age: 30d, size: 5GiB, allowance: 1GiB }
 # Off unless set. Then only components send lines, and stationmaster's policies decide who reads them.
 # Without it, logbook listens on this machine only and lets everybody.
 # stationmaster:

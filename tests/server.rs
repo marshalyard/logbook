@@ -48,6 +48,11 @@ impl Answer {
 impl Logbook {
     /// One that asks a stationmaster, or with `asks` false, one that lets everybody.
     async fn start(asks: bool) -> Self {
+        Self::start_with(asks, "").await
+    }
+
+    /// `more` is further sections of the config.
+    async fn start_with(asks: bool, more: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let mut yaml = format!(
@@ -65,6 +70,7 @@ impl Logbook {
         } else {
             None
         };
+        yaml.push_str(more);
         let config = logbook::config::load(&yaml, &|_| None).unwrap();
         let server = Server::start(&config).await.unwrap();
         let url = format!("http://{}", server.local_addr().unwrap());
@@ -356,6 +362,28 @@ fn others_cannot_reach_it_without_stationmaster() {
         .to_string();
     assert!(refused.contains("stationmaster"), "{refused}");
     assert!(logbook::config::load("server: { listen: '127.0.0.1:8030' }", &|_| None).is_ok());
+}
+
+#[tokio::test]
+async fn what_was_used_is_told_to_those_who_may() {
+    let limits = "limits: { allowance: 1KiB }\n";
+    let mut logbook = Logbook::start_with(true, limits).await;
+    logbook.allow(DEV, &[RESIZE, "logbook:shop:usage"]).await;
+    let roundhouse = logbook.component(ROUNDHOUSE).await;
+    let long = "x".repeat(300);
+    let line = (RESIZE, long.as_str());
+    send(&roundhouse, &[line, line, line]).await;
+    let usage = logbook.get("/v1/tenants/shop/lines/usage", DEV).await;
+    assert_eq!(usage.status, 200, "{}", usage.text);
+    let usage: Value = serde_json::from_str(&usage.text).unwrap();
+    assert_eq!(usage["allowance"], 1024);
+    assert_eq!(usage["size"], 1 << 30);
+    assert_eq!(usage["dropped"]["allowance"], 2);
+    assert!(usage["used"].as_u64().unwrap() >= 300);
+    let other = "stationmaster:shop:account/other";
+    logbook.allow(other, &[RESIZE]).await;
+    let refused = logbook.get("/v1/tenants/shop/lines/usage", other).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
 }
 
 /// An answer that goes on.
