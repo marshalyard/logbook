@@ -1,14 +1,15 @@
 //! Lines that components send, read by those who may.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use http::{Method, Request};
+use http::{Method, Request, Uri};
 use http_body_util::{BodyExt, Full};
 use logbook::server::Server;
 use serde_json::{json, Value};
 use telegraph::client::{self, Http};
-use telegraph::identity::{Identity, SIGN_IN};
+use telegraph::identity::{Identity, Key, SIGN_IN};
 use telegraph::log::{Level, Line, Shipper};
 use telegraph::testing::{signs, Stationmaster, TIMES};
 use tokio::sync::oneshot;
@@ -17,6 +18,8 @@ const RESIZE: &str = "roundhouse:shop:function/resize";
 const SEND: &str = "roundhouse:shop:function/send";
 const DEV: &str = "stationmaster:shop:account/dev";
 const ROUNDHOUSE: &str = "stationmaster::component/roundhouse";
+const STATIONMASTER: &str = "stationmaster::component/stationmaster";
+const LOGBOOK: &str = "stationmaster::component/logbook";
 
 struct Logbook {
     url: String,
@@ -599,4 +602,39 @@ async fn following_up_to_a_time_means_nothing() {
     logbook.allow(DEV, &[RESIZE]).await;
     let answer = logbook.get(&format!("{FOLLOW}&until=1m"), DEV).await;
     assert_eq!(answer.status, 400, "{}", answer.text);
+}
+
+#[tokio::test]
+async fn stationmaster_and_logbook_write_about_themselves() {
+    let mut logbook = Logbook::start(true).await;
+    let operator = "stationmaster::account/operator";
+    logbook
+        .allow(operator, &["stationmaster::component/*"])
+        .await;
+    // Stationmaster tells of no key of its own or of logbook's; logbook knows both already.
+    let station = Identity {
+        name: STATIONMASTER.parse().unwrap(),
+        key: logbook.station().identity.key.clone(),
+    };
+    let key = Key::open(&logbook.dir.path().join("data/identity.key")).unwrap();
+    let own = Identity {
+        name: LOGBOOK.parse().unwrap(),
+        key: Arc::new(key),
+    };
+    // Another key under the same name is a stranger's.
+    let forged = Identity {
+        name: STATIONMASTER.parse().unwrap(),
+        key: Arc::new(Key::open(&logbook.dir.path().join("forged.key")).unwrap()),
+    };
+    let url: Uri = logbook.url.parse().unwrap();
+    for (identity, text) in [(station, "started"), (own, "tidied"), (forged, "forged")] {
+        let about = identity.name.to_string();
+        let shipper = Shipper::start(&url, "a", Some(identity)).unwrap();
+        send(&shipper, &[(&about, text)]).await;
+        let dropped = u64::from(text == "forged");
+        assert_eq!(shipper.counts(), (1 - dropped, dropped), "{text}");
+    }
+    let mut texts = logbook.get("/v1/lines", operator).await.texts().join(" ");
+    texts.make_ascii_lowercase();
+    assert_eq!(texts, "started tidied");
 }

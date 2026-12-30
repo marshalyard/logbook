@@ -8,7 +8,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use logbook::config::{self, Config};
 use logbook::server::Server;
 use logbook::store::{self, Owner, Query};
-use telegraph::process;
+use telegraph::{process, warn};
 use tokio::sync::oneshot;
 
 const USAGE: &str = "usage:
@@ -69,6 +69,10 @@ async fn serve(config: Config) -> Result<(), String> {
     let server = Server::start(&config)
         .await
         .map_err(|error| format!("cannot start: {error}"))?;
+    server
+        .keep_own_lines()
+        .map_err(|error| format!("cannot start: {error}"))?;
+    server.report();
     // Installed before saying we are listening; until then a signal ends the process.
     let (mut hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
     let address = server.local_addr().map_err(|error| error.to_string())?;
@@ -79,7 +83,7 @@ async fn serve(config: Config) -> Result<(), String> {
     }));
     loop {
         tokio::select! {
-            () = hang_up.asked() => eprintln!("a change of the config needs a restart"),
+            () = hang_up.asked() => warn!("a change of the config needs a restart"),
             () = end.asked() => break,
         }
     }

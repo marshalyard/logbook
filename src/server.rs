@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,10 +16,12 @@ use serde_json::{json, Map, Value};
 use telegraph::access::Ask;
 use telegraph::connection::Times;
 use telegraph::deletion::Deletions;
-use telegraph::guard::Guard;
-use telegraph::identity::{take, Name};
+use telegraph::guard::{component, Guard};
+use telegraph::identity::{take, Name, PublicKey, Signer, Signers, HEADER, SHORT};
+use telegraph::log::{self, Shipper};
 use telegraph::metrics::Text;
 use telegraph::server::{answer, json as json_answer, operate, read, serve, with, Reply};
+use telegraph::{info, warn};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
@@ -49,6 +51,8 @@ struct Shared {
     store: Store,
     /// Without one, everybody may do everything, and only this machine can ask.
     guard: Option<Guard>,
+    /// stationmaster and logbook itself, whose keys logbook has without being told.
+    own: Signers,
     /// The tenants that stationmaster says were deleted.
     deletions: Deletions,
     config: Config,
@@ -74,6 +78,7 @@ impl Server {
             .await
             .map_err(io::Error::other)??;
         let deletions = Deletions::default();
+        let mut own = Signers::default();
         let guard = match &config.stationmaster {
             Some(settings) => {
                 let (storage, times) = (&config.storage, Times::default());
@@ -81,31 +86,22 @@ impl Server {
                 let (guard, follow) = opened.await?;
                 tokio::spawn(follow);
                 let me = guard.identity();
-                eprintln!("{} has the public key {}", me.name, me.key.public());
+                let stationmaster = component("stationmaster").map_err(io::Error::other)?;
+                own = Signers::new([
+                    signer(stationmaster, &settings.public_key),
+                    signer(me.name.clone(), me.key.public()),
+                ]);
                 Some(guard)
             }
-            None => {
-                eprintln!(
-                    "warning: without stationmaster everyone on this machine may use logbook"
-                );
-                None
-            }
+            None => None,
         };
-        let owners = store.owners();
-        let most = |owner| config.limits(owner).size;
-        let together = owners.iter().map(most).fold(0, u64::saturating_add);
-        if together > config.total {
-            eprintln!(
-                "warning: the sizes of all tenants add up to more than limits.total; the oldest \
-                 day of all goes first"
-            );
-        }
         let listener = TcpListener::bind(config.listen).await?;
         Ok(Self {
             listener,
             shared: Arc::new(Shared {
                 store,
                 guard,
+                own,
                 deletions,
                 config: config.clone(),
                 over_allowance: AtomicU64::new(0),
@@ -122,6 +118,44 @@ impl Server {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+
+    /// Keeps the lines that logbook says from now on, as it keeps those of the others.
+    pub fn keep_own_lines(&self) -> io::Result<()> {
+        let mut address = self.local_addr()?;
+        if address.ip().is_unspecified() {
+            address.set_ip(Ipv4Addr::LOCALHOST.into());
+        }
+        let url = format!("http://{address}")
+            .parse()
+            .map_err(io::Error::other)?;
+        let identity = self
+            .shared
+            .guard
+            .as_ref()
+            .map(|guard| guard.identity().clone());
+        log::send_to(Shipper::start(&url, "logbook", identity)?);
+        Ok(())
+    }
+
+    /// Says what whoever runs logbook should know of how it started.
+    pub fn report(&self) {
+        match &self.shared.guard {
+            Some(guard) => {
+                let me = guard.identity();
+                info!("{} has the public key {}", me.name, me.key.public());
+            }
+            None => warn!("without stationmaster everyone on this machine may use logbook"),
+        }
+        let (store, config) = (&self.shared.store, &self.shared.config);
+        let most = |owner| config.limits(owner).size;
+        let together = store.owners().iter().map(most).fold(0, u64::saturating_add);
+        if together > config.total {
+            warn!(
+                "the sizes of all tenants add up to more than limits.total; the oldest day of all \
+                 goes first"
+            );
+        }
     }
 
     pub async fn run_until(self, stop: impl Future<Output = ()>) {
@@ -147,6 +181,16 @@ impl Server {
     }
 }
 
+/// One that signs for itself only.
+fn signer(name: Name, key: &PublicKey) -> Signer {
+    Signer {
+        name,
+        key: key.clone(),
+        speaks_for: Vec::new(),
+        longest: SHORT,
+    }
+}
+
 /// Removes the lines of each tenant that was deleted.
 async fn remove_deleted(shared: Arc<Shared>) {
     loop {
@@ -160,7 +204,7 @@ async fn remove_deleted(shared: Arc<Shared>) {
             match removed {
                 Ok(()) => shared.deletions.done(&tenant),
                 Err(problem) => {
-                    eprintln!("warning: cannot remove the lines of {tenant}: {problem}");
+                    warn!("cannot remove the lines of {tenant}: {problem}");
                     shared.deletions.failed(&tenant, &problem.to_string());
                 }
             }
@@ -317,11 +361,23 @@ impl Shared {
         found.unwrap_or_else(|problem| unreadable(&problem))
     }
 
+    /// The sender, if it is one of those in `own`.
+    fn own_sender(&self, request: &mut Request<Incoming>) -> Option<Name> {
+        let token = request.headers().get(HEADER)?.to_str().ok()?;
+        let audience = component("logbook").ok()?;
+        let caller = self.own.check(token, &audience).ok()?;
+        request.headers_mut().remove(HEADER);
+        Some(caller.name)
+    }
+
     async fn take_in(&self, mut request: Request<Incoming>) -> Reply {
         let sender = match &self.guard {
-            Some(guard) => match guard.caller(request.headers_mut(), false) {
-                Ok(sender) => Some(sender),
-                Err(refusal) => return refusal,
+            Some(guard) => match self.own_sender(&mut request) {
+                Some(sender) => Some(sender),
+                None => match guard.caller(request.headers_mut(), false) {
+                    Ok(sender) => Some(sender),
+                    Err(refusal) => return refusal,
+                },
             },
             None => None,
         };
@@ -414,7 +470,7 @@ impl Shared {
             let gone = match gone {
                 Ok(gone) => gone,
                 Err(problem) => {
-                    eprintln!("warning: {by} could not delete all lines about {name}: {problem}");
+                    warn!("{by} could not delete all lines about {name}: {problem}");
                     let text = "not all of them could be deleted; logbook's own log says why";
                     return answer(StatusCode::INTERNAL_SERVER_ERROR, text);
                 }
@@ -631,7 +687,7 @@ fn ndjson<B>(body: B, left_out: bool, incomplete: bool) -> Response<B> {
 }
 
 fn unreadable(problem: &io::Error) -> Reply {
-    eprintln!("warning: cannot read lines: {problem}");
+    warn!("cannot read lines: {problem}");
     let text = "the lines cannot be read";
     answer(StatusCode::INTERNAL_SERVER_ERROR, text)
 }

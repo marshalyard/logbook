@@ -17,6 +17,10 @@ Components send their lines to `POST /v1/logs`, as [OpenTelemetry's logs](https:
 in JSON. telegraph does so when told where logbook is. With stationmaster, a component writes only about itself and the
 things that it owns.
 
+logbook keeps what it says itself in the same way, about `stationmaster::component/logbook`; that it cannot store lines it
+only says on standard error. stationmaster is a component too, and logbook knows its lines by the `public_key` of the
+config.
+
 | Request | |
 |---|---|
 | `GET /v1/tenants/{tenant}/lines` | the newest lines of the tenant that match, oldest of them first |
