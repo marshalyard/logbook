@@ -631,8 +631,9 @@ async fn stationmaster_and_logbook_write_about_themselves() {
         let about = identity.name.to_string();
         let shipper = Shipper::start(&url, "a", Some(identity)).unwrap();
         send(&shipper, &[(&about, text)]).await;
-        let dropped = u64::from(text == "forged");
-        assert_eq!(shipper.counts(), (1 - dropped, dropped), "{text}");
+        // What is signed with another key waits, as that key may yet become known.
+        let sent = u64::from(text != "forged");
+        assert_eq!(shipper.counts(), (sent, 0), "{text}");
     }
     let mut texts = logbook.get("/v1/lines", operator).await.texts().join(" ");
     texts.make_ascii_lowercase();
